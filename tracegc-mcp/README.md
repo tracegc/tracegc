@@ -5,7 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/tracegc-mcp.svg)](https://pypi.org/project/tracegc-mcp/)
 [![Python versions](https://img.shields.io/pypi/pyversions/tracegc-mcp.svg)](https://pypi.org/project/tracegc-mcp/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/tracegc/tracegc)
+[![Tests](https://github.com/tracegc/tracegc/actions/workflows/tests.yml/badge.svg)](https://github.com/tracegc/tracegc/actions/workflows/tests.yml)
 
 ---
 

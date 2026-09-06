@@ -2,10 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-09-06
 
 ### Added
-- **`tracegc-mcp` MCP Server Package**: Added a Model Context Protocol (MCP) server implementation (`tracegc-mcp`) allowing MCP-compatible clients (such as Claude Desktop and Claude Code) to use TraceGC's compaction engine over stdio transport. Exposes `add_event_tool`, `compact_tool`, `get_receipt_tool`, `get_trace_tool`, and `list_events_tool`. Supports both in-memory (`MemoryStore`) and persistent SQLite (`SQLiteStore`) storage backends via `--db-path`, thread-safe session map locking, and LRU session handle eviction (`--max-sessions`).
+- **LangGraph Adapter (`tracegc-langgraph`)**: Fully implemented adapter package with lazy duck-typed callback integration, state diffing, error abandonment, `wrap_graph()` 1-line wrapper, and comprehensive integration tests.
+- **GitHub Actions CI Workflow**: Added `.github/workflows/tests.yml` running the full monorepo test suite (171 tests across core and all adapters) across an OS matrix (Ubuntu and Windows) and Python versions (3.10, 3.11, 3.12).
+- **Python Version & Trove Classifiers**: Added explicit `Programming Language :: Python :: 3` (3.9, 3.10, 3.11, 3.12, 3.13) classifiers and metadata to `pyproject.toml` to enable dynamic version badge rendering on PyPI and Shields.io.
+
+### Fixed
+- **Packaging Scope & Distribution Fix**: Replaced loose `include = ["tracegc*"]` root glob with explicit `packages = ["tracegc", "tracegc.benchmark", "tracegc.benchmark.fixtures"]`. *Note on v0.5.0:* In `tracegc==0.5.0`, the root-level wildcard bundled sibling monorepo packages (`tracegc-crewai`, `tracegc-langgraph`, `tracegc-mcp`, `tracegc-storage`) and their test suites directly into the core wheel on PyPI. Version 0.5.0 has been yanked, and 0.6.0 wheels strictly contain only the core `tracegc` library and benchmark assets.
+- **PyPI Project URLs**: Corrected Web App URL from obsolete `trace-gc-web.vercel.app` (404) to live `tracegc.vercel.app`.
+- **Docs & Benchmarks**: Overhauled all four READMEs with accurate, reproducible benchmark figures, verified copy-pasteable snippets, consistent architectural positioning, and live CI status badges.
+- **PowerShell MCP Shell Handling**: Documented argument delimiter quoting for `claude mcp add` under Windows PowerShell.
 
 ## [0.5.0] - 2026-08-15
 

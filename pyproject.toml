@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracegc"
-version = "0.5.0"
+version = "0.6.0"
 description = "Deterministic, receipt-preserving context compaction library for LLM agents"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -16,11 +16,23 @@ authors = [
     {name = "Rohinth K V"}
 ]
 dependencies = []
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
 [project.urls]
 Homepage = "https://github.com/tracegc/tracegc"
 Issues = "https://github.com/tracegc/tracegc/issues"
-"Web App" = "https://trace-gc-web.vercel.app"
+"Web App" = "https://tracegc.vercel.app"
 
 [project.scripts]
 tracegc = "tracegc.cli:main"
@@ -31,9 +43,8 @@ test = [
     "hypothesis>=6.0.0"
 ]
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["tracegc*"]
+[tool.setuptools]
+packages = ["tracegc", "tracegc.benchmark", "tracegc.benchmark.fixtures"]
 
 [tool.setuptools.package-data]
 "tracegc.benchmark" = ["fixtures/*.json"]
