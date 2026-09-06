@@ -13,8 +13,6 @@ from tracegc_crewai.adapter import (
 )
 
 
-
-
 def test_compact_messages_crewai_basic():
     """Test compact_messages with structured event dicts and message history."""
     history = [
@@ -110,7 +108,6 @@ def test_real_crewai_agent_instantiation():
     """Verify integration with real CrewAI Agent and Crew objects."""
     pytest.importorskip("crewai")
     from crewai import Agent, Crew
-
 
     agent = Agent(
         role="Researcher",
