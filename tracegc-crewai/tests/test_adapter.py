@@ -12,8 +12,7 @@ from tracegc_crewai.adapter import (
     _normalize_crewai_step,
 )
 
-# Gate tests requiring the real crewai package
-crewai = pytest.importorskip("crewai")
+
 
 
 def test_compact_messages_crewai_basic():
@@ -77,6 +76,8 @@ def test_tracegc_crew_adapter_class():
 
 def test_crewai_step_objects_normalization():
     """Verify normalization of real AgentAction, AgentFinish, and TaskOutput objects."""
+    pytest.importorskip("langchain_core")
+    pytest.importorskip("crewai")
     from langchain_core.agents import AgentAction, AgentFinish
     from crewai.tasks.task_output import TaskOutput
 
@@ -107,7 +108,9 @@ def test_crewai_step_objects_normalization():
 
 def test_real_crewai_agent_instantiation():
     """Verify integration with real CrewAI Agent and Crew objects."""
+    pytest.importorskip("crewai")
     from crewai import Agent, Crew
+
 
     agent = Agent(
         role="Researcher",
