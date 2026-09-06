@@ -114,3 +114,18 @@ This document outlines the strict design contracts and invariants that govern **
 **Scope**: This scenario (a node with two parents, one abandoned and one active) is rare in practice because the standard event model gives each node at most one `parent_id`. It can occur when `add_edge()` is called directly or when a graph is constructed programmatically.
 
 **Breaking change**: None for standard usage. Traces where a node was previously (incorrectly) pruned due to rejoining will now correctly retain it.
+
+---
+
+## Entry 28 — MCP Server Context Isolation, LRU Eviction & Error Handling
+
+**Decision**:
+1. **`context_id` Isolation**: `TraceGCMCPServer` does not use a static fallback string (such as `"default"`). `context_id` must be explicitly provided by the caller or auto-generated as a unique UUID when `add_event` creates a new trace. Calling trace operations (`compact`, `get_receipt`, `get_trace`) on an unknown `context_id` returns a structured error (`{"status": "error", "error": "Unknown context_id: ..."}`) rather than silently auto-creating an empty trace.
+2. **LRU Cache Eviction**: `TraceGCMCPServer` maintains active in-memory `TraceGC` client handles using an `OrderedDict` LRU cache (capped at `max_sessions`, default 100). For persistent stores like `SQLiteStore`, evicting a handle drops only the in-memory object; re-accessing an evicted `context_id` reloads the persisted state from disk cleanly.
+3. **Lock Scope Simplicity Tradeoff**: A single server lock (`threading.Lock`) guards session map lookups, creation, and eviction. This is a deliberate simplicity-over-throughput design choice suitable for local MCP server operations.
+4. **DRY Tool Aliasing**: `list_events` is implemented as a direct 1-line delegate call to `get_trace`.
+
+**Rationale**: Eliminates cross-session data collisions, prevents unbounded memory leaks over long server runs, ensures persistent stores preserve data across handle evictions, and provides clean error reporting to MCP client agents.
+
+**Breaking change**: MCP clients calling `compact`, `get_receipt`, or `get_trace` must specify a valid `context_id` previously registered via `add_event`.
+

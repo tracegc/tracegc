@@ -30,9 +30,14 @@ sdist/
 *.bak
 next_wait.json
 scripts/logs/
+scratch/
+*.db
+*.db-shm
+*.db-wal
 
 # IDEs and editors
 .vscode/
 .idea/
 *.swp
 *.swo
+

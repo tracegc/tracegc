@@ -4,10 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracegc-mcp"
-version = "0.1.0"
+version = "0.5.0"
 description = "MCP protocol adapters for tracegc"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "tracegc"
+    "tracegc",
+    "tracegc-storage",
+    "mcp>=1.0.0"
 ]
+
+[project.scripts]
+tracegc-mcp = "tracegc_mcp.server:main"

@@ -2,7 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`tracegc-mcp` MCP Server Package**: Added a Model Context Protocol (MCP) server implementation (`tracegc-mcp`) allowing MCP-compatible clients (such as Claude Desktop and Claude Code) to use TraceGC's compaction engine over stdio transport. Exposes `add_event_tool`, `compact_tool`, `get_receipt_tool`, `get_trace_tool`, and `list_events_tool`. Supports both in-memory (`MemoryStore`) and persistent SQLite (`SQLiteStore`) storage backends via `--db-path`, thread-safe session map locking, and LRU session handle eviction (`--max-sessions`).
+
 ## [0.5.0] - 2026-08-15
+
 
 ### Changed
 - **Breaking Monorepo Rename**: Renamed core library package, imports, and CLI executable from `trace-gc` / `trace_gc` to `tracegc` (no hyphen/underscore). Renamed adapter packages to `tracegc-langgraph`, `tracegc-crewai`, `tracegc-mcp`, and `tracegc-storage`. Import paths across all packages now use `tracegc`, `tracegc_langgraph`, `tracegc_crewai`, `tracegc_mcp`, and `tracegc_storage`.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracegc-storage"
-version = "0.1.0"
+version = "0.5.0"
 description = "Storage adapters for tracegc"
 readme = "README.md"
 requires-python = ">=3.9"
