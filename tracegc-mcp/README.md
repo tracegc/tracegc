@@ -56,6 +56,8 @@ Register with a single command:
 claude mcp add tracegc -- tracegc-mcp --db-path ./tracegc_sessions.db
 ```
 
+> **Windows PowerShell users:** quote the delimiter — `claude mcp add tracegc "--" tracegc-mcp --db-path ./tracegc_sessions.db` — otherwise PowerShell swallows the bare `--` and Claude Code will error with "unknown option '--db-path'".
+
 ---
 
 ## Real Benchmark: Before & After Compaction
