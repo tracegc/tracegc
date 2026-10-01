@@ -36,7 +36,7 @@
 
 ## Why This Exists
 
-As autonomous AI agents execute tasks over multiple turns, their interaction logs expand linearly. Every turn accumulates superseded variable assignments, failed tool attempts, duplicated searches, and abandoned execution branches.
+As autonomous AI agents execute tasks over multiple turns, their interaction logs expand linearly. Every turn accumulates superseded variable assignments, failed tool attempts, duplicated searches, and abandoned execution branches..
 
 Existing solutions force developers into a flawed tradeoff:
 - **Naive Window Truncation**: Drops the oldest history once token limits are reached, destroying initial instructions, system constraints, and early architectural decisions (causing 0% decision accuracy on medium/long traces).
