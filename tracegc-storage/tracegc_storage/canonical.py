@@ -1,11 +1,5 @@
-import hashlib
-import json
+from __future__ import annotations
 
-def canonical_payload(events: list[dict]) -> bytes:
-    return json.dumps(
-        events, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False, allow_nan=False,
-    ).encode("utf-8")
+from tracegc.store.canonical import canonical_payload, payload_hash
 
-def payload_hash(events: list[dict]) -> str:
-    return hashlib.sha256(canonical_payload(events)).hexdigest()
+__all__ = ["canonical_payload", "payload_hash"]

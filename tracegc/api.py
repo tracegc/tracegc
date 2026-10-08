@@ -122,7 +122,7 @@ class TraceGC:
         cache: Optional[SemanticCache] = None,
     ) -> None:
         if store is None:
-            from tracegc_storage import MemoryStore
+            from .store import MemoryStore
             store = MemoryStore()
         self.store = store
         self.context_id = self.store.create(context_id)
