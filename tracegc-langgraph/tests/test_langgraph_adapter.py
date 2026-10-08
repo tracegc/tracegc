@@ -216,3 +216,44 @@ def test_state_key_overwrite_prunes_earlier_set_var():
     assert recovered["value"] == 1
     assert recovered["pruned"] is True
 
+
+def test_tool_call_delay_matching():
+    """tool_result.call_id must equal the tool_call id even with a delay between start and end."""
+    import time
+    cb = TraceGCLangGraphCallback()
+    cb.on_tool_start({"name": "search"}, "test query", run_id="tool_run_1")
+    time.sleep(0.01)  # 10ms delay ensures timestamps differ
+    cb.on_tool_end("search result", run_id="tool_run_1")
+
+    tool_call = next(e for e in cb.steps if e["type"] == "tool_call")
+    tool_result = next(e for e in cb.steps if e["type"] == "tool_result")
+
+    assert tool_result["call_id"] == tool_call["id"]
+
+
+def test_on_chain_error_prunes_node_events():
+    """An errored node's emitted events must actually be pruned by compact() via abandon ref_to."""
+    cb = TraceGCLangGraphCallback()
+    # Node starts
+    cb.on_chain_start(None, {"input": "start"}, run_id="node_run_1", metadata={"langgraph_node": "failing_node"})
+    # Emits a tool call inside node
+    cb.on_tool_start({"name": "fetch"}, "data", run_id="tool_run_1")
+    cb.on_tool_end("partial", run_id="tool_run_1")
+    # Node raises error
+    cb.on_chain_error(RuntimeError("node failure"), run_id="node_run_1")
+
+    comp_res = cb.compact()
+    pruned_ids = [r.node_id for r in comp_res.receipts]
+
+    tool_call = next(e for e in cb.steps if e["type"] == "tool_call")
+    tool_result = next(e for e in cb.steps if e["type"] == "tool_result")
+    abandon_event = next(e for e in cb.steps if e["type"] == "abandon")
+
+    # The abandon event must reference real event ids, not the string node name
+    assert "failing_node" not in abandon_event["ref_to"]
+    assert tool_call["id"] in abandon_event["ref_to"] or tool_result["id"] in abandon_event["ref_to"]
+    # Compacting must actually prune the tool events
+    assert tool_call["id"] in pruned_ids
+    assert tool_result["id"] in pruned_ids
+
+

@@ -73,6 +73,7 @@ class TraceGCLangGraphCallback(BaseCallbackHandler):
         super().__init__()
         self.steps: List[Dict[str, Any]] = []
         self.active_runs: Dict[str, Dict[str, Any]] = {}
+        self.tool_call_ids: Dict[str, str] = {}
         self.prev_state: Dict[str, Any] = {}
         self.on_step_callback = on_step_callback
         self.compact_kwargs = compact_kwargs
@@ -96,6 +97,7 @@ class TraceGCLangGraphCallback(BaseCallbackHandler):
                 "node": node_name,
                 "inputs": inputs,
                 "timestamp": ts,
+                "emitted_event_ids": [],
             }
 
     def on_chain_end(self, outputs: Dict[str, Any], **kwargs: Any) -> None:
@@ -141,17 +143,20 @@ class TraceGCLangGraphCallback(BaseCallbackHandler):
             node_info = self.active_runs.pop(run_id)
             node_name = node_info["node"]
             ts = int(time.time() * 1000) + self._next_seq()
+            emitted_ids = list(node_info.get("emitted_event_ids", []))
 
-            abandon_event = {
-                "id": f"abandon_{node_name}_{ts}",
-                "type": "abandon",
-                "timestamp": ts,
-                "ref_to": [node_name],
-                "error": str(error),
-            }
-            self.steps.append(abandon_event)
-            if self.on_step_callback:
-                self.on_step_callback(abandon_event)
+            # Only emit abandon if there are real events from this run to prune
+            if emitted_ids:
+                abandon_event = {
+                    "id": f"abandon_{node_name}_{ts}",
+                    "type": "abandon",
+                    "timestamp": ts,
+                    "ref_to": emitted_ids,
+                    "error": str(error),
+                }
+                self.steps.append(abandon_event)
+                if self.on_step_callback:
+                    self.on_step_callback(abandon_event)
 
     def on_tool_start(
         self, serialized: Dict[str, Any], input_str: str, **kwargs: Any
@@ -160,9 +165,22 @@ class TraceGCLangGraphCallback(BaseCallbackHandler):
         run_id = str(kwargs.get("run_id", ""))
         tool_name = serialized.get("name", kwargs.get("name", "unknown_tool"))
         ts = int(time.time() * 1000) + self._next_seq()
+        event_id = f"tool_call_{run_id}_{ts}"
+
+        if run_id:
+            self.tool_call_ids[run_id] = event_id
+
+        # Associate with the active node run if one exists
+        parent_run_id = str(kwargs.get("parent_run_id", ""))
+        if parent_run_id in self.active_runs:
+            self.active_runs[parent_run_id]["emitted_event_ids"].append(event_id)
+        elif self.active_runs:
+            # Fallback to the latest active run if parent_run_id is not passed
+            latest_run = list(self.active_runs.values())[-1]
+            latest_run["emitted_event_ids"].append(event_id)
 
         event = {
-            "id": f"tool_call_{run_id}_{ts}",
+            "id": event_id,
             "type": "tool_call",
             "timestamp": ts,
             "tool_name": tool_name,
@@ -176,12 +194,22 @@ class TraceGCLangGraphCallback(BaseCallbackHandler):
         """Invoked when a tool completes inside a node."""
         run_id = str(kwargs.get("run_id", ""))
         ts = int(time.time() * 1000) + self._next_seq()
+        call_id = self.tool_call_ids.pop(run_id, f"tool_call_{run_id}_{ts-1}")
+        event_id = f"tool_result_{run_id}_{ts}"
+
+        # Associate with the active node run if one exists
+        parent_run_id = str(kwargs.get("parent_run_id", ""))
+        if parent_run_id in self.active_runs:
+            self.active_runs[parent_run_id]["emitted_event_ids"].append(event_id)
+        elif self.active_runs:
+            latest_run = list(self.active_runs.values())[-1]
+            latest_run["emitted_event_ids"].append(event_id)
 
         event = {
-            "id": f"tool_result_{run_id}_{ts}",
+            "id": event_id,
             "type": "tool_result",
             "timestamp": ts,
-            "call_id": f"tool_call_{run_id}_{ts-1}",
+            "call_id": call_id,
             "result": output,
         }
         self.steps.append(event)
@@ -201,6 +229,7 @@ class TraceGCLangGraphCallback(BaseCallbackHandler):
         """Clear recorded step events and state memory."""
         self.steps.clear()
         self.active_runs.clear()
+        self.tool_call_ids.clear()
         self.prev_state.clear()
 
 
