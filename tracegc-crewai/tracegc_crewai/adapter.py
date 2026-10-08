@@ -11,8 +11,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from tracegc.api import compact, CompactionResult
 
 
-def _normalize_crewai_step(step: Any) -> dict:
-    """Convert a CrewAI step output object, tuple, or dict into a standard TraceGC message dict."""
+import time
+
+def _normalize_crewai_step(step: Any, idx: int = 0, base_ts: int = 1000) -> Union[dict, list[dict]]:
+    """Convert a CrewAI step output object, tuple, or dict into standard TraceGC event dict(s)."""
     if isinstance(step, dict):
         return dict(step)
 
@@ -20,7 +22,15 @@ def _normalize_crewai_step(step: Any) -> dict:
         return {"role": "user", "content": step}
 
     if isinstance(step, (list, tuple)):
-        parts = [_normalize_crewai_step(item) for item in step]
+        parts = []
+        for i, item in enumerate(step):
+            res = _normalize_crewai_step(item, idx=idx + i, base_ts=base_ts)
+            if isinstance(res, list):
+                parts.extend(res)
+            else:
+                parts.append(res)
+        if all(isinstance(p, dict) and "type" in p and "id" in p for p in parts):
+            return parts
         combined_content = "\n".join(
             p.get("content", str(p)) if isinstance(p, dict) else str(p) for p in parts
         )
@@ -28,17 +38,39 @@ def _normalize_crewai_step(step: Any) -> dict:
 
     # CrewAI AgentAction (has .tool / .tool_input / .log / .thought)
     if hasattr(step, "tool") or hasattr(step, "tool_input"):
-        tool_name = getattr(step, "tool", "unknown_tool")
+        tool_name = str(getattr(step, "tool", "unknown_tool"))
         tool_input = getattr(step, "tool_input", {})
-        thought = getattr(step, "thought", getattr(step, "log", ""))
-        text = getattr(step, "text", getattr(step, "result", getattr(step, "output", "")))
+        thought = str(getattr(step, "thought", getattr(step, "log", "")))
+        text = str(getattr(step, "text", getattr(step, "result", getattr(step, "output", ""))))
+        arguments = tool_input if isinstance(tool_input, dict) else {"input": str(tool_input)}
+        if thought:
+            arguments = dict(arguments)
+            arguments["thought"] = thought
+
+        ts = base_ts + idx * 20
+        tc_id = f"crewai_call_{idx}_{ts}"
         content = f"Thought: {thought}\nAction: {tool_name}\nInput: {tool_input}\nOutput: {text}".strip()
-        return {
+
+        tc_event = {
+            "id": tc_id,
             "type": "tool_call",
-            "tool_name": str(tool_name),
-            "arguments": tool_input if isinstance(tool_input, dict) else {"input": str(tool_input)},
+            "timestamp": ts,
+            "tool_name": tool_name,
+            "arguments": arguments,
             "content": content,
         }
+
+        if text:
+            tr_id = f"crewai_result_{idx}_{ts+1}"
+            tr_event = {
+                "id": tr_id,
+                "type": "tool_result",
+                "timestamp": ts + 1,
+                "call_id": tc_id,
+                "result": text,
+            }
+            return [tc_event, tr_event]
+        return tc_event
 
     # CrewAI AgentFinish (has .return_values / .log)
     if hasattr(step, "return_values"):
@@ -60,23 +92,15 @@ def compact_messages(
     history: List[Any],
     **kwargs: Any,
 ) -> CompactionResult:
-    """Compact a history of CrewAI step outputs, task outputs, or message objects.
-
-    Parameters
-    ----------
-    history:
-        List of CrewAI step outputs (AgentAction, ToolResult, AgentFinish, TaskOutput),
-        tuples, dicts, or strings representing execution history.
-    **kwargs:
-        Additional options passed directly to ``tracegc.api.compact()``
-        (e.g., ``prune_semantic=True``, ``tracked_decision_keys={...}``).
-
-    Returns
-    -------
-    CompactionResult
-        The result containing compacted messages, graph, and pruned receipts.
-    """
-    normalized = [_normalize_crewai_step(item) for item in history]
+    """Compact a history of CrewAI step outputs, task outputs, or message objects."""
+    base_ts = int(time.time() * 1000)
+    normalized: List[Any] = []
+    for idx, item in enumerate(history):
+        norm = _normalize_crewai_step(item, idx=idx, base_ts=base_ts)
+        if isinstance(norm, list):
+            normalized.extend(norm)
+        else:
+            normalized.append(norm)
     return compact(normalized, **kwargs)
 
 

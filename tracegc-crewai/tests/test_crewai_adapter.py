@@ -125,3 +125,38 @@ def test_real_crewai_agent_instantiation():
         verbose=False,
     )
     assert crew.step_callback is cb
+
+
+def test_consecutive_crewai_steps_preserve_tool_structure():
+    """Two consecutive AgentAction-like steps must emit real tool events and not prune fields as superseded."""
+    from types import SimpleNamespace
+    step1 = SimpleNamespace(
+        tool="search",
+        tool_input={"q": "python"},
+        thought="need python info",
+        text="result 1",
+    )
+    step2 = SimpleNamespace(
+        tool="search",
+        tool_input={"q": "golang"},
+        thought="need golang info",
+        text="result 2",
+    )
+
+    res = compact_messages([step1, step2])
+    # Neither step's content may be pruned just for sharing field names ("Thought", "Action", "Input", "Output")
+    pruned_keys = [
+        r.event.get("key") for r in res.receipts
+        if r.event and r.event.get("type") == "set_var"
+    ]
+    assert "Thought" not in pruned_keys
+    assert "Action" not in pruned_keys
+    assert "Input" not in pruned_keys
+    assert "Output" not in pruned_keys
+
+    # Both steps (tool calls and results) must survive in compacted messages without being pruned
+    assert len(res.receipts) == 0
+    assert len(res.messages) == 4
+    types = [m.get("type") for m in res.messages]
+    assert types == ["tool_call", "tool_result", "tool_call", "tool_result"]
+
