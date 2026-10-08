@@ -74,3 +74,17 @@ def test_dedup_protection():
     assert "tr2" in pruned
     assert "tr2" in graph.pruned
     assert graph.prune_reasons["tr2"] == "duplicate of tr1"
+
+
+def test_cycle_collapse_protected_node_not_pruned():
+    """A cycle containing a protected node must not collapse away protected events."""
+    from tracegc.compactor import compact_events
+    events = [
+        {"id": "p", "type": "decision", "timestamp": 1, "parent_id": "q", "content": "crit", "importance": "critical"},
+        {"id": "q", "type": "decision", "timestamp": 2, "parent_id": "p", "content": "x"}
+    ]
+    result = compact_events(events)
+    assert "p" not in result["pruned_ids"]
+    assert "p" in result["protected_ids"]
+    assert any(e["id"] == "p" for e in result["compact_events"])
+

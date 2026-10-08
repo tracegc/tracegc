@@ -119,6 +119,11 @@ class StateGraph:
                 if indeg[child] == 0:
                     ts = self.nodes[child].get("timestamp", 0)
                     heapq.heappush(pq, (ts, child))
+        if len(order) < len(self.nodes):
+            visited = set(order)
+            remaining = [n for n in self.nodes if n not in visited]
+            remaining.sort(key=lambda n: self.nodes[n].get("timestamp", 0))
+            order.extend(remaining)
         return order
 
     # ---------------------------------------------------------------------

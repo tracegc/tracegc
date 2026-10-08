@@ -12,6 +12,7 @@ import hashlib
 from typing import List, Dict, Set
 
 from .graph import StateGraph
+from .retention_policy import is_protected
 
 
 def _deterministic_cluster_id(member_ids: List[str]) -> str:
@@ -92,6 +93,24 @@ def collapse_cycles(graph: StateGraph) -> List[str]:
 
     receipt_ids: List[str] = []
     for component in sccs:
+        # Check if any member of the cycle is protected
+        protected_in_cycle = [
+            mid for mid in component
+            if is_protected(graph.nodes.get(mid, {}))
+        ]
+        if protected_in_cycle:
+            # Cycles with protected nodes must not be collapsed away (preserves invariant 20)
+            for mid in protected_in_cycle:
+                graph.protected.add(mid)
+                ev = graph.nodes.get(mid, {})
+                if ev.get("importance") == "critical":
+                    graph.protected_reasons[mid] = "importance=critical"
+                elif ev.get("retain_until") in {"task_end", "session_end"}:
+                    graph.protected_reasons[mid] = f"retain_until={ev['retain_until']}"
+                else:
+                    graph.protected_reasons[mid] = "protected from cycle collapse"
+            continue
+
         member_ids = sorted(component)
         receipt_id = _deterministic_cluster_id(member_ids)
         receipt_node = {
