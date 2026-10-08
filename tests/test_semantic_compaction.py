@@ -143,7 +143,7 @@ def test_receipt_recovery():
 
 def test_resolved_error_pruning():
     # 11. Resolved error pruning
-    # test command fails first, then succeeds later
+    # test command fails first, then succeeds later with identical command
     events = [
         {"id": "e1", "type": "command_run", "timestamp": 100, "parent_id": None, "command": "pytest tests/a.py", "exit_code": 1},
         {"id": "e2", "type": "command_run", "timestamp": 110, "parent_id": "e1", "command": "pytest tests/a.py", "exit_code": 0},
@@ -151,6 +151,38 @@ def test_resolved_error_pruning():
     res = compact_events(events)
     assert "e1" in res["pruned_ids"]
     assert "e2" not in res["pruned_ids"]
+
+
+def test_command_run_false_positive_not_pruned():
+    """A failed command_run must NOT be pruned by an unrelated passing command_run sharing only the first word."""
+    events = [
+        {"id": "e1", "type": "command_run", "timestamp": 100, "parent_id": None, "command": "pytest tests/test_a.py", "exit_code": 1},
+        {"id": "e2", "type": "command_run", "timestamp": 110, "parent_id": "e1", "command": "pytest tests/test_b.py", "exit_code": 0},
+    ]
+    res = compact_events(events)
+    assert "e1" not in res["pruned_ids"]
+    assert "e2" not in res["pruned_ids"]
+
+
+def test_error_event_false_positive_not_pruned():
+    """An error event must NOT be pruned by an unrelated verification without explicit link."""
+    events = [
+        {"id": "err1", "type": "error", "timestamp": 100, "parent_id": None, "message": "Database connection timeout"},
+        {"id": "v1", "type": "verification", "timestamp": 110, "parent_id": "err1", "content": "UI button rendered", "passed": True},
+    ]
+    res = compact_events(events)
+    assert "err1" not in res["pruned_ids"]
+
+
+def test_error_event_true_positive_pruned():
+    """An error event explicitly related to a passing verification (or sharing call_id / related_to) IS pruned."""
+    events = [
+        {"id": "err1", "type": "error", "timestamp": 100, "parent_id": None, "message": "Database connection timeout", "related_to": "v1"},
+        {"id": "v1", "type": "verification", "timestamp": 110, "parent_id": "err1", "content": "Database connected successfully", "passed": True},
+    ]
+    res = compact_events(events)
+    assert "err1" in res["pruned_ids"]
+
 
 
 def test_ambiguous_and_low_confidence_retention():

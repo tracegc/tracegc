@@ -295,16 +295,37 @@ def apply_semantic_pruning(
             for succ in successes:
                 if succ["timestamp"] > err["timestamp"]:
                     if err["type"] == "command_run" and succ["type"] == "command_run":
-                        if err.get("command", "").split()[0] == succ.get("command", "").split()[0]:
+                        # Require identical full command or explicit link
+                        if err.get("command", "").strip() == succ.get("command", "").strip():
+                            resolver = succ
+                            break
+                        elif err.get("related_to") == succ["id"] or succ.get("related_to") == err_id:
                             resolver = succ
                             break
                     elif err["type"] == "test_run" and succ["type"] == "test_run":
-                        if set(err.get("test_names", [])) == set(succ.get("test_names", [])):
+                        # Require identical test_names or explicit link
+                        if set(err.get("test_names", [])) == set(succ.get("test_names", [])) and err.get("test_names"):
+                            resolver = succ
+                            break
+                        elif err.get("related_to") == succ["id"] or succ.get("related_to") == err_id:
                             resolver = succ
                             break
                     elif err["type"] == "error" and succ["type"] == "verification":
-                        resolver = succ
-                        break
+                        # Require explicit relationship
+                        if err.get("related_to") == succ["id"] or succ.get("related_to") == err_id:
+                            resolver = succ
+                            break
+                        elif err.get("call_id") and err.get("call_id") == succ.get("call_id"):
+                            resolver = succ
+                            break
+                    else:
+                        # Any error/failed event with explicit link to a success event
+                        if err.get("related_to") == succ["id"] or succ.get("related_to") == err_id:
+                            resolver = succ
+                            break
+                        elif err.get("call_id") and err.get("call_id") == succ.get("call_id"):
+                            resolver = succ
+                            break
 
             if resolver:
                 if err_id in active_referenced_ids:
