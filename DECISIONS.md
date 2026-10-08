@@ -9,39 +9,39 @@ This document outlines the strict design contracts and invariants that govern **
 2.  **Storage and protocol adapters live in separate packages.**
     *   *Verification*: Verified by repository project structure layout and presence of isolated packages (`tracegc-storage`, `tracegc-mcp`, `tracegc-langgraph`).
 3.  **MCP calls use explicit context_id handles.**
-    *   *Verification*: Verified by API schema tests in `tests/test_mcp_protocol.py`.
+    *   *Verification*: Verified by API schema tests in `tracegc-mcp/tests/test_mcp_server.py`.
 4.  **context_append is idempotent.**
-    *   *Verification*: Verified by idempotency checks in `tests/test_idempotency.py`.
+    *   *Verification*: Verified by idempotency checks in `tracegc-storage/tests/test_conformance.py::test_idempotency_replay_and_conflict`.
 5.  **Same request_id + different canonical payload = conflict.**
-    *   *Verification*: Verified by conflict trigger tests in `tests/test_idempotency.py`.
+    *   *Verification*: Verified by conflict trigger tests in `tracegc-storage/tests/test_conformance.py::test_idempotency_replay_and_conflict`.
 6.  **Canonical serialization rejects NaN/Infinity (allow_nan=False).**
-    *   *Verification*: Verified by ValueError checks on serialization payloads in `tests/test_canonicalization.py`.
+    *   *Verification*: Verified by ValueError checks on serialization payloads in `tracegc-storage/tests/test_canonical.py::test_canonical_rejects_nan_and_inf`.
 7.  **Expiration never implies deletion.**
-    *   *Verification*: Verified by verifying data persistence post-expiration in `tests/test_lifecycle.py`.
+    *   *Verification*: Verified by verifying data persistence post-expiration in `tracegc-storage/tests/test_conformance.py::test_lifecycle_and_reads`.
 8.  **Receipts remain recoverable until explicit purge.**
-    *   *Verification*: Verified by `get_receipt` lookup tests on expired-but-not-purged contexts in `tests/test_lifecycle.py`.
+    *   *Verification*: Verified by `get_receipt` lookup tests on expired-but-not-purged contexts in `tracegc-storage/tests/test_conformance.py::test_lifecycle_and_reads`.
 9.  **Core pruning decisions remain deterministic.**
     *   *Verification*: Verified by differential properties tests running multiple random seeds in `tests/test_properties.py`.
 10. **Persisted event/result formats carry schema_version 1.**
-    *   *Verification*: Verified by schema validation checks in `tests/test_schemas.py`.
+    *   *Verification*: Verified by schema validation checks in `tests/test_coding_agent_schema.py` and `tracegc-storage/tests/test_conformance.py`.
 11. **tracegc imports and runs in a bare virtualenv with zero extras.**
     *   *Verification*: Checked by bare imports verification in `tests/test_dependencies.py`.
 12. **Appends to one context are serialized.**
-    *   *Verification*: Tested by concurrent append stress tests in `tests/test_concurrency.py`.
+    *   *Verification*: Tested by concurrent append stress tests in `tracegc-storage/tests/test_sqlite_store.py::test_sqlite_concurrency`.
 13. **Every compaction reads a consistent committed snapshot.**
-    *   *Verification*: Tested by snapshot reads verification in `tests/test_storage_consistency.py`.
+    *   *Verification*: Tested by snapshot reads verification in `tracegc-storage/tests/test_conformance.py::test_compaction_staleness`.
 14. **A compaction records snapshot_sequence and may become stale.**
-    *   *Verification*: Tested by staleness detection checks in `tests/test_storage_consistency.py`.
+    *   *Verification*: Tested by staleness detection checks in `tracegc-storage/tests/test_conformance.py::test_compaction_staleness`.
 15. **get_receipt on a purged context raises ContextPurgedError.**
-    *   *Verification*: Verified by purged context error assertions in `tests/test_lifecycle.py`.
+    *   *Verification*: Verified by purged context error assertions in `tracegc-storage/tests/test_conformance.py::test_lifecycle_and_reads`.
 16. **context_inspect has a versioned response schema.**
-    *   *Verification*: Checked by inspecting API response structure checks in `tests/test_schemas.py`.
+    *   *Verification*: Checked by metadata and compaction schema inspection in `tracegc-storage/tests/test_conformance.py`.
 17. **context_id is not an authorization boundary.**
     *   *Verification*: Documented and verified in architectural and threat model documents.
 18. **AppendResult exposes committed sequence boundaries and replay status.**
-    *   *Verification*: Checked by validating return schemas of append calls in `tests/test_storage_appends.py`.
+    *   *Verification*: Checked by validating return schemas of append calls in `tracegc-storage/tests/test_conformance.py::test_idempotency_replay_and_conflict`.
 19. **Committed event sequences are contiguous; rolled-back transactions consume no committed sequence.**
-    *   *Verification*: Tested by contiguous sequence number assertion checks under transaction rollbacks in `tests/test_concurrency.py`.
+    *   *Verification*: Tested by contiguous sequence number assertion checks under transaction rollbacks in `tracegc-storage/tests/test_conformance.py::test_sequence_contiguity`.
 20. **A protected event cannot be pruned unless an explicit override policy is active.**
     *   *Verification*: Verified by retention policy logic test assertions in `tests/test_retention_policy.py`.
 21. **MCP protocol metadata and TraceGC result_schema_version are independent versioning layers.**

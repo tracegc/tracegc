@@ -139,3 +139,12 @@ def test_end_to_end_compaction_mix():
     assert "e1" not in res["pruned_ids"]
     assert "e2" not in res["pruned_ids"]
     assert "e4" not in res["pruned_ids"]
+
+
+def test_boolean_timestamp_rejected():
+    """validate_event must reject boolean timestamps (bool is a subclass of int in Python)."""
+    with pytest.raises(ValueError, match="must be a non‑negative integer"):
+        validate_event({"id": "e1", "type": "decision", "timestamp": True, "content": "dec"})
+    with pytest.raises(ValueError, match="must be a non‑negative integer"):
+        validate_event({"id": "e1", "type": "decision", "timestamp": False, "content": "dec"})
+

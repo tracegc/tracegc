@@ -74,7 +74,10 @@ def validate_event(event: Dict[str, Any]) -> Dict[str, Any]:
     _require(not missing, f"Missing required fields for {ev_type}: {missing}")
     # Generic field checks
     _require(isinstance(event["id"], str) and event["id"], "'id' must be a non‑empty string")
-    _require(isinstance(event["timestamp"], int) and event["timestamp"] >= 0, "'timestamp' must be a non‑negative integer")
+    _require(
+        isinstance(event["timestamp"], int) and not isinstance(event["timestamp"], bool) and event["timestamp"] >= 0,
+        "'timestamp' must be a non‑negative integer"
+    )
     # Optional generic fields
     if "parent_id" in event:
         _require(event["parent_id"] is None or isinstance(event["parent_id"], str), "'parent_id' must be str or None")
