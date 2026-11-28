@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.2] - 2026-11-28
+
+### Fixed
+- **PyPI Logo & Documentation Links**: Replaced relative image and document links in `README.md` with absolute `raw.githubusercontent.com` / `github.com` URLs so the logo, license badge, and doc links render properly on PyPI as well as GitHub.
+- **CI Matrix & Python Support**: Dropped EOL Python 3.9 (unsupported by `ubuntu-latest` runners and `mcp`/`langgraph` dependencies) and aligned `requires-python = ">=3.10"` with the passing 3.10–3.13 CI matrix on Ubuntu and Windows.
+
 ## [0.6.1] - 2026-11-28
 
 ### Fixed

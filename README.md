@@ -2,11 +2,11 @@
   <a href="https://tracegc.vercel.app">
     <picture>
       <source media="(prefers-color-scheme: dark)"
-              srcset="docs/assets/tracegc-logo-horizontal-dark.svg">
+              srcset="https://raw.githubusercontent.com/tracegc/tracegc/main/docs/assets/tracegc-logo-horizontal-dark.svg">
       <source media="(prefers-color-scheme: light)"
-              srcset="docs/assets/tracegc-logo-horizontal-light.svg">
+              srcset="https://raw.githubusercontent.com/tracegc/tracegc/main/docs/assets/tracegc-logo-horizontal-light.svg">
       <img
-        src="docs/assets/tracegc-logo-horizontal-light.png"
+        src="https://raw.githubusercontent.com/tracegc/tracegc/main/docs/assets/tracegc-logo-horizontal-light.png"
         alt="TraceGC"
         width="500">
     </picture>
@@ -18,7 +18,7 @@
 <p align="center">
   <a href="https://pypi.org/project/tracegc/"><img src="https://img.shields.io/pypi/v/tracegc.svg" alt="PyPI Version"></a>
   <a href="https://pypi.org/project/tracegc/"><img src="https://img.shields.io/pypi/pyversions/tracegc.svg" alt="Python Versions"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
+  <a href="https://github.com/tracegc/tracegc/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
   <a href="https://github.com/tracegc/tracegc/actions/workflows/tests.yml"><img src="https://github.com/tracegc/tracegc/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
   <a href="https://tracegc.vercel.app"><img src="https://img.shields.io/badge/Live-Web%20App-blueviolet" alt="Live Web App"></a>
   <a href="https://colab.research.google.com/github/tracegc/tracegc/blob/main/demo/colab_demo.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"></a>
@@ -26,9 +26,9 @@
 
 <p align="center">
   <a href="https://tracegc.vercel.app">Playground</a> •
-  <a href="SPEC.md">Specification</a> •
-  <a href="WRITEUP.md">Writeup</a> •
-  <a href="tracegc/benchmark/benchmark_report.md">Benchmarks</a> •
+  <a href="https://github.com/tracegc/tracegc/blob/main/SPEC.md">Specification</a> •
+  <a href="https://github.com/tracegc/tracegc/blob/main/WRITEUP.md">Writeup</a> •
+  <a href="https://github.com/tracegc/tracegc/blob/main/tracegc/benchmark/benchmark_report.md">Benchmarks</a> •
   <a href="https://github.com/tracegc/tracegc/issues">Issues</a>
 </p>
 
