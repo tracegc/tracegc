@@ -72,7 +72,6 @@ class SQLiteStore:
                     event_type TEXT NOT NULL,
                     timestamp INTEGER NOT NULL,
                     payload_json TEXT NOT NULL,
-                    pruned INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (context_id, event_id)
                 );
                 """)
@@ -220,8 +219,8 @@ class SQLiteStore:
                 ev["sequence"] = assigned_seq
                 conn.execute(
                     """
-                    INSERT INTO events (context_id, event_id, sequence, event_type, timestamp, payload_json, pruned)
-                    VALUES (?, ?, ?, ?, ?, ?, 0)
+                    INSERT INTO events (context_id, event_id, sequence, event_type, timestamp, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (context_id, ev["id"], assigned_seq, ev["type"], ev["timestamp"], json.dumps(ev))
                 )
