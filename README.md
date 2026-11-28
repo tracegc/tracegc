@@ -42,7 +42,7 @@ Existing solutions force developers into a flawed tradeoff:
 - **Naive Window Truncation**: Drops the oldest history once token limits are reached, destroying initial instructions, system constraints, and early architectural decisions (causing 0% decision accuracy on medium/long traces).
 - **LLM-Driven Summarization**: Adds 5–50 seconds of latency per turn, burns API tokens, outputs non-deterministic summaries, and consistently erases critical decision rationale ("context rot").
 
-**TraceGC operates at the structural layer**: It compiles execution traces into a directed multigraph and mathematically prunes provably-dead elements in **< 2ms locally** with zero model calls. When an event is pruned, TraceGC leaves an inline audit receipt stub (`[RECEIPT node_id]`), guaranteeing that any pruned payload remains 100% restorable on-demand.
+**TraceGC operates at the structural layer**: It compiles execution traces into a directed multigraph and mathematically prunes provably-dead elements in **~1–3 ms locally** (~1.1 ms short, ~2.8 ms long) with zero model calls. When an event is pruned, TraceGC leaves an inline audit receipt stub (`[RECEIPT node_id]`), guaranteeing that any pruned payload remains 100% restorable on-demand.
 
 ---
 
@@ -142,7 +142,7 @@ TraceGC is continuously evaluated against synthetic and natural agent execution 
 | | ai_summarize_recursive | 219.2 | 100% | 0.0% | 100% | 0.0% | No |
 | | **tracegc_pipeline** | **1028.3** | **100%** | **100%** | **100%** | **100%** | **Yes** |
 
-> **Key Finding**: TraceGC is the only method that achieves **100% accuracy across all four evaluation probes** at every trace length while executing deterministically in < 2ms without API costs.
+> **Key Finding**: In our benchmark suite, TraceGC was the only method to achieve **100% accuracy across all four semantic evaluation probes** (Recall, Artifact, Continuation, and Decision) at every trace length while executing deterministically in ~1–3 ms without model calls or API costs.
 > Full details and reproducibility steps are in the [Benchmark Report](tracegc/benchmark/benchmark_report.md).
 
 ---
@@ -151,7 +151,7 @@ TraceGC is continuously evaluated against synthetic and natural agent execution 
 
 - **Provider-Native Compaction (Anthropic `compact`, OpenAI Codex-Max)**: Provider compaction is model-driven summarization integrated into the provider's API. TraceGC is structure-driven and runs *upstream* as a deterministic pre-filter. Pruning dead branches and overwritten state before calling provider compaction reduces input tokens and prevents the model from summarizing away crucial decision rationale.
 - **Content Compression (Headroom)**: Headroom compresses incoming message content (using heuristics and trained ML) while keeping conversation history intact to optimize KV-cache hits. TraceGC operates on accumulated history, pruning dead state and obsolete tool executions. The two are complementary.
-- **OS-Inspired Memory (MemGPT / Letta)**: MemGPT manages context through virtual paging and LLM-driven self-editing functions. TraceGC is an offline, sub-millisecond graph compilation pipeline that runs without background LLM loops.
+- **OS-Inspired Memory (MemGPT / Letta)**: MemGPT manages context through virtual paging and LLM-driven self-editing functions. TraceGC is an offline, low-latency (~1–3 ms) graph compilation pipeline that runs without background LLM loops.
 - **Knowledge Graphs (Cognee)**: Cognee structures facts into entity-relation graphs for semantic search. TraceGC focuses on execution trace compaction for prompt optimization.
 
 ---

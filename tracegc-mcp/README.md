@@ -17,7 +17,7 @@ Without context management:
 1. **Context Window Saturation**: Traces hit provider limits, forcing emergency context truncation that destroys original requirements and design decisions.
 2. **High Latency & Costs**: Resending hundreds of stale tool outputs on every turn multiplies token costs and slows down agent response times.
 
-`tracegc-mcp` runs locally as a standard MCP server over stdio. It allows agent clients to record events incrementally, compact history deterministically in **< 2ms**, and retrieve pruned information on-demand via audit receipts.
+`tracegc-mcp` runs locally as a standard MCP server over stdio. It allows agent clients to record events incrementally, compact history deterministically in **~1–3 ms**, and retrieve pruned information on-demand via audit receipts.
 
 ---
 

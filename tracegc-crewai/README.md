@@ -17,7 +17,7 @@ Leaving this uncompacted step output in the crew's running context window causes
 1. **Token Bloat**: Each subsequent agent re-reads obsolete thoughts and failed commands, driving up token consumption.
 2. **Action Loops & Confusion**: Agents get distracted by older, superseded decisions (e.g. attempting to use a database engine that was already replaced).
 
-`tracegc-crewai` hooks directly into CrewAI's `step_callback` to normalize execution steps into a dependency DAG, deterministically pruning dead paths and superseded state in **< 2ms locally** with zero model calls.
+`tracegc-crewai` hooks directly into CrewAI's `step_callback` to normalize execution steps into a dependency DAG, deterministically pruning dead paths and superseded state in **~1–3 ms locally** with zero model calls.
 
 ---
 

@@ -17,7 +17,7 @@ Re-submitting this uncompacted history to an LLM at each node step causes two pr
 1. **Token Bloat**: Rapidly expands input prompt token counts, increasing cost and response latency.
 2. **Context Rot**: The model sees multiple historical values for the same key, risking hallucinations and decisions based on stale intermediate state.
 
-`tracegc-langgraph` solves this with a one-line wrapper that diffs state transitions, detects superseded variables, and prunes dead branches in **< 2ms locally** with zero model calls.
+`tracegc-langgraph` solves this with a one-line wrapper that diffs state transitions, detects superseded variables, and prunes dead branches in **~1–3 ms locally** with zero model calls.
 
 ---
 

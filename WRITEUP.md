@@ -176,7 +176,7 @@ latency, and non-determinism.
 
 **TraceGC was the only method to score 100% across all four semantic
 probes — recall, artifact-tracking, continuation, and decision — on
-every trace length, with zero cost, sub-millisecond latency, and full
+every trace length, with zero cost, low-millisecond latency (~1.1–2.8 ms), and full
 determinism.** Its compression ratio is more conservative than the
 alternatives by design: the receipts model means nothing is ever
 permanently lost, only deferred behind a resolvable pointer.
