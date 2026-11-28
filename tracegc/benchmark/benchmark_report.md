@@ -7,7 +7,7 @@ This report presents a comparative evaluation of context compaction methods for 
 1. **Standout Performer: `tracegc_pipeline`**
    * Achieved **100% accuracy** on all evaluation probes (Recall, Artifact, Continuation, and Decision) at every trace length.
    * Reduced prompt size by **~21% in tokens** compared to `full_history` on LONG traces.
-   * Completely **deterministic** (yes) with zero latency overhead (averaging ~0.0028 seconds), offering full-history accuracy at lower cost with reproducible outputs.
+   * Completely **deterministic** (yes) with minimal local overhead (measured compaction latency ranged from approximately 1.1 to 2.8 ms across the tested trace sizes), offering full-history accuracy at lower cost with reproducible outputs.
 
 2. **Failure Mode of Naive Baselines (`truncate_by_event_count`, `truncate_by_token_count`)**
    * These simple window-based pruning strategies perform well on SHORT traces but **collapse to 0% accuracy** on recall, continuation, and decision probes the moment traces exceed "short" lengths. This demonstrates the critical need for semantic compaction.
@@ -24,11 +24,11 @@ This report presents a comparative evaluation of context compaction methods for 
 
 ### Methodology Note: Exact Substring Matching
 > [!NOTE]
-> The decision probe checks for exact substring survival against the original event text. This structurally favors methods that preserve verbatim text (`truncate_by_event_count`, `truncate_by_token_count`, `tracegc_pipeline`) over methods that paraphrase (`ai_summarize_single`, `ai_summarize_recursive`) — a correctly-summarized, semantically accurate paraphrase can score 0% on this probe even when it retains the right information in different words. We report probe scores as-is because they're deterministic and reproducible, but this benchmark measures literal information survival, not downstream answer correctness. For a test of actual downstream answer correctness (an LLM answering a real question from compacted vs. full context), see the Scenario 5 stress-test result in the [Supplementary Finding: Live Answer-Quality Check](https://github.com/athishio/tracegc/blob/main/WRITEUP.md#supplementary-finding-live-answer-quality-check) section of `WRITEUP.md`. We have not separately investigated the low artifact-accuracy scores for AI summarization on long traces, so this caveat does not extend to that metric either — it may reflect a genuine limitation of summarization, a different measurement artifact, or something else; it is simply unexamined.
+> The decision probe checks for exact substring survival against the original event text. This structurally favors methods that preserve verbatim text (`truncate_by_event_count`, `truncate_by_token_count`, `tracegc_pipeline`) over methods that paraphrase (`ai_summarize_single`, `ai_summarize_recursive`) — a correctly-summarized, semantically accurate paraphrase can score 0% on this probe even when it retains the right information in different words. We report probe scores as-is because they're deterministic and reproducible, but this benchmark measures literal information survival, not downstream answer correctness. For a test of actual downstream answer correctness (an LLM answering a real question from compacted vs. full context), see the Scenario 5 stress-test result in the [Supplementary Finding: Live Answer-Quality Check](https://github.com/tracegc/tracegc/blob/main/WRITEUP.md#supplementary-finding-live-answer-quality-check) section of `WRITEUP.md`. We have not separately investigated the low artifact-accuracy scores for AI summarization on long traces, so this caveat does not extend to that metric either — it may reflect a genuine limitation of summarization, a different measurement artifact, or something else; it is simply unexamined.
 
 ### Methodology Note: Cycle Collapse Verification
 > [!NOTE]
-> Cycle-collapsing behavior (defensive graph loop collapsing) is verified separately under synthetic cyclic traces in [`tests/test_topo_sampler.py`](file:///e:/TraceGC/tests/test_topo_sampler.py). All comparative benchmark numbers are scored against natural, un-injected event traces.
+> Cycle-collapsing behavior (defensive graph loop collapsing) is verified separately under synthetic cyclic traces in [`tests/test_topo_sampler.py`](https://github.com/tracegc/tracegc/blob/main/tests/test_topo_sampler.py). All comparative benchmark numbers are scored against natural, un-injected event traces.
 
 
 ### Comparative Benchmark — SHORT Traces
