@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.1] - 2026-11-28
+
+### Fixed
+- **Zero-Dependency Quick Start (`tracegc.store`)**: Moved `MemoryStore`, `ContextStore`, storage errors, and canonical payload hashing directly into core `tracegc/store/` (`tracegc-storage` re-exports them for backward compatibility). `pip install tracegc` and `TraceGC()` now work cleanly in an isolated environment without installing `tracegc-storage`.
+- **Cycle Collapse Retention**: Preserved protected events inside strongly connected components (`collapse_cycles`) and retained uncollapsed cycle nodes in topological order.
+- **Resolved-Error Pruning Precision**: Tightened Rule 4 in `semantic_engine.py` to require explicit `related_to` / `call_id` links or exact full command/test name matches.
+- **LangGraph & CrewAI Adapters**: Tracked `tool_call` IDs by `run_id` across delays and referenced real emitted node IDs in `on_chain_error` (`tracegc-langgraph`); emitted structured `tool_call`/`tool_result` events with stable IDs for `AgentAction` steps (`tracegc-crewai`).
+- **Validation & Schema**: Rejected boolean timestamps in `validate_event()`, updated `AGENTS.md` to document all 18 event types and integer timestamps, corrected `DECISIONS.md` test citations, and removed unused `events.pruned` column from `SQLiteStore`.
+- **Benchmark & Latency Framing**: Aligned README and writeup latency claims (`~1–3 ms locally`, matching 1.1–2.8 ms benchmark measurements) and clarified that 100% accuracy figures refer to the four semantic evaluation probes in the benchmark suite.
+
 ## [0.6.0] - 2026-09-06
 
 ### Added
