@@ -16,6 +16,8 @@ behaviour to only ``sequence`` edges when required (e.g. dead‑branch pruning).
 
 from __future__ import annotations
 
+import copy
+
 from collections import defaultdict, deque
 from typing import Dict, List, Tuple, Iterable, Set
 
@@ -57,7 +59,7 @@ class StateGraph:
         """
         if node_id not in self.nodes:
             raise KeyError(f"Unknown node id: {node_id}")
-        result = dict(self.nodes[node_id])
+        result = copy.deepcopy(self.nodes[node_id])
         if node_id in self.decision_status:
             result["status"] = self.decision_status[node_id]
         return result

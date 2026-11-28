@@ -96,3 +96,15 @@ def test_iterative_tarjan_100k_linear_chain():
     assert len(result["compact_events"]) == n, "All events must survive (no cycles, no abandons)"
     assert len(result["pruned_ids"]) == 0
     print(f"100K linear chain completed in {dt:.3f}s")
+
+
+def test_single_node_self_loop_collapsed():
+    """A single-node sequence self-loop (u -> u) must be detected and collapsed as a cycle."""
+    graph = StateGraph()
+    graph.add_node({"id": "A", "type": "decision", "timestamp": 100, "content": "looping"})
+    graph.add_edge("A", "A", "sequence")
+
+    receipt_ids = collapse_cycles(graph)
+    assert len(receipt_ids) == 1
+    assert "A" in graph.pruned
+    assert ("A", "A") not in [(s, d) for s, d, t in graph.edges if t == "sequence"]

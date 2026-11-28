@@ -118,3 +118,23 @@ def test_receipt_json_round_trip():
     deserialized = json.loads(serialized)
     assert deserialized[0]["id"] == "ev"
     assert deserialized[0]["timestamp"] == 42
+
+
+def test_receipt_nested_deepcopy_isolation():
+    """Mutating nested dicts/lists on a recovered receipt must not mutate graph.nodes."""
+    graph = StateGraph()
+    graph.add_node({
+        "id": "tc1",
+        "type": "tool_call",
+        "timestamp": 100,
+        "tool_name": "run",
+        "arguments": {"cmd": "pytest", "flags": ["-q"]},
+    })
+    graph.mark_pruned("tc1")
+
+    recovered = get_receipt(graph, "tc1")
+    recovered["arguments"]["cmd"] = "rm -rf"
+    recovered["arguments"]["flags"].append("--force")
+
+    assert graph.nodes["tc1"]["arguments"]["cmd"] == "pytest"
+    assert graph.nodes["tc1"]["arguments"]["flags"] == ["-q"]

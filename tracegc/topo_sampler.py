@@ -88,7 +88,10 @@ def collapse_cycles(graph: StateGraph) -> List[str]:
                         component.add(w)
                         if w == v:
                             break
-                    if len(component) > 1:
+                    if len(component) > 1 or (
+                        len(component) == 1
+                        and v in graph.get_children(v, edge_types=["sequence"])
+                    ):
                         sccs.append(component)
 
     receipt_ids: List[str] = []
