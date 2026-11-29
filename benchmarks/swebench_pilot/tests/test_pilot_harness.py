@@ -633,7 +633,7 @@ def test_persistent_docker_container_and_preflight(tmp_path: Path, monkeypatch):
 def test_docker_user_posix_uid_gid_mapping(tmp_path: Path, monkeypatch):
     """Verify POSIX workspaces map docker_user to repo owner UID:GID and reject root-owned dirs."""
     import pytest
-    from benchmarks.swebench_pilot.tools import _default_docker_user
+    from benchmarks.swebench_pilot.tools import RepoToolset, _default_docker_user
 
     repo_dir = tmp_path / "uid_repo"
     _init_buggy_git_repo(repo_dir)
