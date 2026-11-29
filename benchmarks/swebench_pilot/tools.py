@@ -130,7 +130,50 @@ class RepoToolset:
         self.active_graph: Any = None
         self._seq = 0
         self._last_event_id: Optional[str] = None
+        self._container_id: Optional[str] = None
         self.base_sha = self._capture_base_sha()
+
+    def start_sandbox(self) -> None:
+        """Start a persistent per-task Docker container when sandbox_mode == 'docker'."""
+        if self.sandbox_mode != "docker" or self._container_id is not None:
+            return
+        proc = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--network",
+                "none",
+                "--memory",
+                "2g",
+                "--cpus",
+                "2",
+                "-v",
+                f"{self.repo_dir}:/workspace",
+                "-w",
+                "/workspace",
+                self.docker_image,
+                "sleep",
+                "infinity",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to start Docker sandbox container: {proc.stderr.strip()}")
+        self._container_id = proc.stdout.strip()
+
+    def close(self) -> None:
+        """Remove persistent Docker container if one was started."""
+        if self._container_id is not None:
+            subprocess.run(
+                ["docker", "rm", "-f", self._container_id],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self._container_id = None
 
     def _capture_base_sha(self) -> Optional[str]:
         proc = subprocess.run(
@@ -241,11 +284,22 @@ class RepoToolset:
         return output
 
     def _list_files(self, pattern: str) -> str:
-        matches = sorted(
-            str(p.relative_to(self.repo_dir)).replace("\\", "/")
-            for p in self.repo_dir.glob(pattern)
-            if p.is_file() and ".git" not in p.parts
-        )
+        pat_path = Path(pattern)
+        if (
+            pat_path.is_absolute()
+            or pattern.startswith(("/", "\\"))
+            or (len(pattern) >= 2 and pattern[1] == ":")
+            or ".." in pat_path.parts
+        ):
+            raise ValueError(f"Invalid glob pattern (must stay inside repo root): {pattern}")
+        matches = []
+        for p in self.repo_dir.glob(pattern):
+            resolved = p.resolve()
+            if self.repo_dir not in resolved.parents:
+                continue
+            if resolved.is_file() and ".git" not in resolved.parts:
+                matches.append(str(resolved.relative_to(self.repo_dir)).replace("\\", "/"))
+        matches = sorted(set(matches))
         if not matches:
             return "(no matching files)"
         return "\n".join(matches[:200])
@@ -294,42 +348,33 @@ class RepoToolset:
         )
         return f"Successfully updated {rel_path} (diff_hash={diff_hash})"
 
-    def _run_command(self, command: str) -> str:
+    def _exec_in_sandbox(self, command: str) -> subprocess.CompletedProcess[str]:
         if self.sandbox_mode == "docker":
-            proc = subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--network",
-                    "none",
-                    "--memory",
-                    "2g",
-                    "--cpus",
-                    "2",
-                    "-v",
-                    f"{self.repo_dir}:/workspace",
-                    "-w",
-                    "/workspace",
-                    self.docker_image,
-                    "sh",
-                    "-c",
-                    command,
-                ],
+            self.start_sandbox()
+            assert self._container_id is not None
+            return subprocess.run(
+                ["docker", "exec", self._container_id, "sh", "-c", command],
                 capture_output=True,
                 text=True,
                 timeout=self.command_timeout,
             )
-        else:
-            proc = subprocess.run(
-                command,
-                cwd=str(self.repo_dir),
-                shell=True,
-                env=_sanitized_env(),
-                capture_output=True,
-                text=True,
-                timeout=self.command_timeout,
-            )
+        return subprocess.run(
+            command,
+            cwd=str(self.repo_dir),
+            shell=True,
+            env=_sanitized_env(),
+            capture_output=True,
+            text=True,
+            timeout=self.command_timeout,
+        )
+
+    def run_verification(self, command: str) -> bool:
+        """Run a post-session verification command inside the exact same sandbox."""
+        proc = self._exec_in_sandbox(command)
+        return proc.returncode == 0
+
+    def _run_command(self, command: str) -> str:
+        proc = self._exec_in_sandbox(command)
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         cmd_id = self._append_event(
             {

@@ -12,6 +12,7 @@ Separate ablation strategy (adds get_receipt tool):
 
 from __future__ import annotations
 
+import inspect
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol
@@ -19,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol
 import tiktoken
 
 from tracegc.compactor import compact_events
+from .llm import SUMMARIZER_INSTRUCTIONS, worst_case_rates
 
 STRATEGIES = (
     "full_history",
@@ -59,8 +61,10 @@ class CompactionStepMetrics:
     tokens_after: int
     compaction_latency_ms: float
     token_count_latency_ms: float = 0.0
+    summarization_latency_ms: float = 0.0
     token_counter_source: str = "tiktoken_estimate"
     failed: bool = False
+    budget_refused: bool = False
     error: Optional[str] = None
     pruned_ids: List[str] = field(default_factory=list)
     extra_input_tokens: int = 0
@@ -92,6 +96,9 @@ class ContextStrategy(Protocol):
         self,
         messages: List[Dict[str, Any]],
         events: List[Dict[str, Any]],
+        budget_remaining_usd: Optional[float] = None,
+        default_max_output_tokens: int = 1024,
+        summarizer_token_counter: Optional[Callable[[str], int]] = None,
     ) -> PreparedContext:
         ...
 
@@ -107,6 +114,9 @@ class FullHistoryStrategy:
         self,
         messages: List[Dict[str, Any]],
         events: List[Dict[str, Any]],
+        budget_remaining_usd: Optional[float] = None,
+        default_max_output_tokens: int = 1024,
+        summarizer_token_counter: Optional[Callable[[str], int]] = None,
     ) -> PreparedContext:
         tokens = count_messages_tokens(messages)
         return PreparedContext(
@@ -139,6 +149,9 @@ class SlidingWindowStrategy:
         self,
         messages: List[Dict[str, Any]],
         events: List[Dict[str, Any]],
+        budget_remaining_usd: Optional[float] = None,
+        default_max_output_tokens: int = 1024,
+        summarizer_token_counter: Optional[Callable[[str], int]] = None,
     ) -> PreparedContext:
         t0 = time.perf_counter()
         tokens_before = count_messages_tokens(messages)
@@ -208,6 +221,9 @@ class LLMSummarizationStrategy:
         self,
         messages: List[Dict[str, Any]],
         events: List[Dict[str, Any]],
+        budget_remaining_usd: Optional[float] = None,
+        default_max_output_tokens: int = 1024,
+        summarizer_token_counter: Optional[Callable[[str], int]] = None,
     ) -> PreparedContext:
         t0 = time.perf_counter()
         tokens_before = count_messages_tokens(messages)
@@ -226,7 +242,7 @@ class LLMSummarizationStrategy:
 
         head = list(messages[:1])
         split_idx = max(1, len(messages) - self.keep_recent)
-        while split_idx > 1 and messages[split_idx].get("role") == "tool":
+        while split_idx > 1 and split_idx < len(messages) and messages[split_idx].get("role") == "tool":
             split_idx -= 1
 
         older = messages[1:split_idx]
@@ -266,8 +282,77 @@ class LLMSummarizationStrategy:
         extra_cached = 0
         extra_cache_write = 0
         extra_cost = 0.0
+        sum_latency_ms = 0.0
+        budget_refused = False
+
+        # Pre-flight budget check BEFORE issuing summarization API call
+        sum_max_out: Optional[int] = default_max_output_tokens
+        if budget_remaining_usd is not None:
+            if callable(summarizer_token_counter):
+                try:
+                    sum_in_tokens = int(summarizer_token_counter(transcript))
+                except Exception:
+                    local_dt = (time.perf_counter() - t0) * 1000.0
+                    return PreparedContext(
+                        messages=list(messages),
+                        metrics=CompactionStepMetrics(
+                            strategy=self.name,
+                            tokens_before=tokens_before,
+                            tokens_after=tokens_before,
+                            compaction_latency_ms=local_dt,
+                            failed=True,
+                            budget_refused=True,
+                            error="Summarization refused: token counter failed under strict budget",
+                        ),
+                    )
+            else:
+                sum_in_tokens = int(
+                    count_tokens(SUMMARIZER_INSTRUCTIONS + "\n" + transcript) * 1.25
+                ) + 64
+
+            worst_in_rate, worst_out_rate = worst_case_rates(sum_in_tokens)
+            worst_in_cost = (sum_in_tokens / 1_000_000.0) * worst_in_rate
+            if budget_remaining_usd <= worst_in_cost:
+                local_dt = (time.perf_counter() - t0) * 1000.0
+                return PreparedContext(
+                    messages=list(messages),
+                    metrics=CompactionStepMetrics(
+                        strategy=self.name,
+                        tokens_before=tokens_before,
+                        tokens_after=tokens_before,
+                        compaction_latency_ms=local_dt,
+                        failed=True,
+                        budget_refused=True,
+                        error="Budget insufficient for summarization input",
+                    ),
+                )
+            affordable_out = int(((budget_remaining_usd - worst_in_cost) / worst_out_rate) * 1_000_000)
+            if affordable_out < 1:
+                local_dt = (time.perf_counter() - t0) * 1000.0
+                return PreparedContext(
+                    messages=list(messages),
+                    metrics=CompactionStepMetrics(
+                        strategy=self.name,
+                        tokens_before=tokens_before,
+                        tokens_after=tokens_before,
+                        compaction_latency_ms=local_dt,
+                        failed=True,
+                        budget_refused=True,
+                        error="Budget insufficient for summarization output",
+                    ),
+                )
+            sum_max_out = min(default_max_output_tokens, affordable_out)
+
+        local_before_api_ms = (time.perf_counter() - t0) * 1000.0
+        api_t0 = time.perf_counter()
         try:
-            res = self.summarizer_fn(transcript)
+            sig = inspect.signature(self.summarizer_fn)
+            if "max_output_tokens" in sig.parameters:
+                res = self.summarizer_fn(transcript, max_output_tokens=sum_max_out)
+            else:
+                res = self.summarizer_fn(transcript)
+            sum_latency_ms = (time.perf_counter() - api_t0) * 1000.0
+
             if isinstance(res, str):
                 summary_text = res
             else:
@@ -285,12 +370,16 @@ class LLMSummarizationStrategy:
             failed = False
             err = None
         except Exception as exc:
+            sum_latency_ms = (time.perf_counter() - api_t0) * 1000.0
             # Fail safe: preserve full original history rather than silently dropping older turns
             compacted = list(messages)
             failed = True
             err = str(exc)
+
         tokens_after = count_messages_tokens(compacted)
-        dt_ms = (time.perf_counter() - t0) * 1000.0
+        local_dt_ms = local_before_api_ms + max(
+            0.0, ((time.perf_counter() - t0) * 1000.0) - local_before_api_ms - sum_latency_ms
+        )
 
         return PreparedContext(
             messages=compacted,
@@ -298,8 +387,10 @@ class LLMSummarizationStrategy:
                 strategy=self.name,
                 tokens_before=tokens_before,
                 tokens_after=tokens_after,
-                compaction_latency_ms=dt_ms,
+                compaction_latency_ms=local_dt_ms,
+                summarization_latency_ms=sum_latency_ms,
                 failed=failed,
+                budget_refused=budget_refused,
                 error=err,
                 extra_input_tokens=extra_in,
                 extra_output_tokens=extra_out,
@@ -323,6 +414,9 @@ class TraceGCStrategy:
         self,
         messages: List[Dict[str, Any]],
         events: List[Dict[str, Any]],
+        budget_remaining_usd: Optional[float] = None,
+        default_max_output_tokens: int = 1024,
+        summarizer_token_counter: Optional[Callable[[str], int]] = None,
     ) -> PreparedContext:
         t0 = time.perf_counter()
         tokens_before = count_messages_tokens(messages)

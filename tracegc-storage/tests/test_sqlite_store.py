@@ -136,23 +136,27 @@ def test_sqlite_status_check_race(tmp_path):
 
     errors = []
     successes = []
+    append_started = threading.Event()
 
     def worker_append():
         thread_store = SQLiteStore(db_file)
         try:
-            for i in range(100):
+            for i in range(500):
                 thread_store.append(cid, [{"id": f"race-e{i}", "type": "decision", "timestamp": 100 + i, "content": "race"}])
                 successes.append(i)
+                if i == 2:
+                    append_started.set()
                 time.sleep(0.001)
         except ContextPurgedError:
             errors.append("purged")
         finally:
+            append_started.set()
             thread_store.close()
 
     def worker_purge():
         thread_store = SQLiteStore(db_file)
         try:
-            time.sleep(0.02)  # Let some appends run
+            append_started.wait(timeout=5.0)  # Ensure appends are actively running
             thread_store.purge(cid)
         finally:
             thread_store.close()

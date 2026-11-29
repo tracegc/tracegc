@@ -23,31 +23,40 @@ CLI_STRATEGIES = tuple(STRATEGIES) + ("tracegc",)
 
 
 @contextmanager
-def disposable_git_worktree(repo_dir: Path) -> Iterator[Path]:
-    """Create a detached disposable git worktree and always clean it up on exit."""
+def disposable_repo_clone(repo_dir: Path) -> Iterator[Path]:
+    """Create a self-contained disposable git clone (with full .git inside) and clean up on exit."""
     repo_dir = repo_dir.resolve()
-    worktree_root = Path(tempfile.gettempdir()) / f"tracegc_wt_{uuid.uuid4().hex[:10]}"
+    clone_root = Path(tempfile.gettempdir()) / f"tracegc_wt_{uuid.uuid4().hex[:10]}"
     proc = subprocess.run(
-        ["git", "worktree", "add", "--detach", str(worktree_root), "HEAD"],
-        cwd=str(repo_dir),
+        ["git", "clone", "--no-hardlinks", str(repo_dir), str(clone_root)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to create disposable git clone: {proc.stderr.strip()}")
+    try:
+        yield clone_root
+    finally:
+        if clone_root.exists():
+            shutil.rmtree(clone_root, ignore_errors=True)
+
+
+def verify_docker_preflight(docker_image: str) -> None:
+    """Verify Docker daemon is reachable and the target image can run a container."""
+    info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=15)
+    if info.returncode != 0:
+        raise RuntimeError(f"Docker daemon preflight failed: {info.stderr.strip()}")
+    probe = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", docker_image, "python", "--version"],
         capture_output=True,
         text=True,
         timeout=30,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"Failed to create disposable git worktree: {proc.stderr.strip()}")
-    try:
-        yield worktree_root
-    finally:
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(worktree_root)],
-            cwd=str(repo_dir),
-            capture_output=True,
-            text=True,
-            timeout=30,
+    if probe.returncode != 0:
+        raise RuntimeError(
+            f"Docker container preflight failed for image {docker_image!r}: {probe.stderr.strip()}"
         )
-        if worktree_root.exists():
-            shutil.rmtree(worktree_root, ignore_errors=True)
 
 
 def load_task_file(task_path: Path) -> Dict[str, Any]:
@@ -88,17 +97,21 @@ def run_dev(args: argparse.Namespace) -> int:
 
     # Validate strategy construction (offline-safe summarizer placeholder for dry-run)
     if args.dry_run:
+        if sandbox_mode == "docker":
+            verify_docker_preflight(args.docker_image)
         strategy = build_strategy(
             args.strategy,
             summarizer_fn=(lambda txt: "") if args.strategy == "llm_summarization" else None,
         )
-        with disposable_git_worktree(repo_dir) as wt:
+        with disposable_repo_clone(repo_dir) as wt:
             tools = get_tool_schemas(include_receipt_tool=strategy.enable_receipt_tool)
             summary = {
                 "dry_run": True,
                 "instance_id": task["instance_id"],
                 "strategy": strategy.name,
                 "is_ablation": strategy.is_ablation,
+                "sandbox_mode": sandbox_mode,
+                "docker_verified": sandbox_mode == "docker",
                 "model": MODEL_NAME,
                 "reasoning_effort": REASONING_EFFORT,
                 "prompt_version": PROMPT_VERSION,
@@ -130,33 +143,20 @@ def run_dev(args: argparse.Namespace) -> int:
         docker_image=args.docker_image,
     )
 
-    with disposable_git_worktree(repo_dir) as wt:
+    with disposable_repo_clone(repo_dir) as wt:
         result = runner.run_task(
             instance_id=task["instance_id"],
             problem_statement=task["problem_statement"],
             repo_dir=wt,
             run_index=args.run_index,
+            verification_command=task.get("test_command"),
         )
 
-        # Optional post-run verification test command inside the modified worktree
-        test_passed: Optional[bool] = None
-        if task.get("test_command"):
-            proc = subprocess.run(
-                task["test_command"],
-                cwd=str(wt),
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            test_passed = proc.returncode == 0
-
-    # Persist artifacts outside the disposable worktree
+    # Persist artifacts outside the disposable clone
     (output_dir / "final.patch").write_text(result.model_patch, encoding="utf-8")
     write_prediction_jsonl([result], output_dir / "predictions.jsonl")
 
     telemetry = result.to_telemetry_record()
-    telemetry["test_passed"] = test_passed
     with (output_dir / "telemetry.jsonl").open("w", encoding="utf-8") as f:
         f.write(json.dumps(telemetry) + "\n")
 
@@ -171,6 +171,7 @@ def run_dev(args: argparse.Namespace) -> int:
                 "reduction_pct": round(s.reduction_pct, 2),
                 "compaction_latency_ms": round(s.compaction_latency_ms, 4),
                 "token_count_latency_ms": round(s.token_count_latency_ms, 4),
+                "summarization_latency_ms": round(s.summarization_latency_ms, 4),
                 "token_counter_source": s.token_counter_source,
                 "extra_cost_usd": round(s.extra_cost_usd, 6),
                 "failed": s.failed,

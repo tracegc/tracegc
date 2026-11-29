@@ -68,19 +68,28 @@ def test_huge_trace_performance_and_linearity():
     trace_small = make_chain(1000)
     trace_large = make_chain(10000)
 
-    # Warmup
-    compact_events(trace_small)
+    import statistics
 
-    t0 = time.perf_counter()
+    # Warmup both sizes so JIT/module caches/GC pools are settled
     compact_events(trace_small)
-    dt_small = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
     compact_events(trace_large)
-    dt_large = time.perf_counter() - t0
 
-    print(f"1,000 events took:  {dt_small:.4f}s")
-    print(f"10,000 events took: {dt_large:.4f}s")
+    small_times = []
+    large_times = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        compact_events(trace_small)
+        small_times.append(time.perf_counter() - t0)
+
+        t0 = time.perf_counter()
+        compact_events(trace_large)
+        large_times.append(time.perf_counter() - t0)
+
+    dt_small = statistics.median(small_times)
+    dt_large = statistics.median(large_times)
+
+    print(f"1,000 events median:  {dt_small:.4f}s")
+    print(f"10,000 events median: {dt_large:.4f}s")
 
     # Verify that execution time for 10,000 events is reasonable (less than 5.0 seconds)
     # and scaling is approximately linear or O(N log N).

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import statistics
 import subprocess
@@ -13,14 +14,13 @@ from typing import Any, Dict, List, Optional, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .llm import (
-    INPUT_PRICE_PER_1M,
     MODEL_NAME,
-    OUTPUT_PRICE_PER_1M,
     REASONING_EFFORT,
     ResponsesClient,
     compute_cost_usd,
+    worst_case_rates,
 )
-from .strategies import CompactionStepMetrics, ContextStrategy
+from .strategies import CompactionStepMetrics, ContextStrategy, count_messages_tokens, count_tokens
 from .tools import RepoToolset, SandboxMode, get_tool_schemas
 
 PROMPT_VERSION = "v1.0"
@@ -90,6 +90,7 @@ class SessionResult:
     incomplete_trace: bool
     budget_exceeded: bool
     token_counter_source: str
+    test_passed: Optional[bool] = None
     sandbox_mode: str = "host_sanitized"
     repo_git_sha: str = "unknown"
     prompt_version: str = PROMPT_VERSION
@@ -115,6 +116,16 @@ class SessionResult:
     @property
     def p95_token_count_ms(self) -> float:
         latencies = [s.token_count_latency_ms for s in self.compaction_steps]
+        return _percentile(latencies, 95.0)
+
+    @property
+    def median_summarization_ms(self) -> float:
+        latencies = [s.summarization_latency_ms for s in self.compaction_steps if s.summarization_latency_ms > 0]
+        return statistics.median(latencies) if latencies else 0.0
+
+    @property
+    def p95_summarization_ms(self) -> float:
+        latencies = [s.summarization_latency_ms for s in self.compaction_steps if s.summarization_latency_ms > 0]
         return _percentile(latencies, 95.0)
 
     @property
@@ -162,9 +173,12 @@ class SessionResult:
             "p95_compaction_ms": round(self.p95_compaction_ms, 4),
             "median_token_count_ms": round(self.median_token_count_ms, 4),
             "p95_token_count_ms": round(self.p95_token_count_ms, 4),
+            "median_summarization_ms": round(self.median_summarization_ms, 4),
+            "p95_summarization_ms": round(self.p95_summarization_ms, 4),
             "failed_compactions": self.failed_compactions,
             "incomplete_trace": self.incomplete_trace,
             "budget_exceeded": self.budget_exceeded,
+            "test_passed": self.test_passed,
             "has_patch": bool(self.model_patch.strip()),
         }
 
@@ -208,6 +222,7 @@ class PilotRunner:
         problem_statement: str,
         repo_dir: str | Path,
         run_index: int = 1,
+        verification_command: Optional[str] = None,
     ) -> SessionResult:
         t_start = time.perf_counter()
         repo_path = Path(repo_dir).resolve()
@@ -249,7 +264,19 @@ class PilotRunner:
                     "pending_tool_calls": [],
                 }
 
-            prepared = self.strategy.prepare(state["messages"], toolset.events)
+            budget_remaining = (self.max_cost_usd - total_cost) if self.max_cost_usd is not None else None
+            sum_counter = getattr(self.llm_client, "count_summarization_tokens", None)
+            prep_sig = inspect.signature(self.strategy.prepare)
+            if "budget_remaining_usd" in prep_sig.parameters:
+                prepared = self.strategy.prepare(
+                    state["messages"],
+                    toolset.events,
+                    budget_remaining_usd=budget_remaining,
+                    default_max_output_tokens=min(1024, self.default_max_output_tokens),
+                    summarizer_token_counter=sum_counter if callable(sum_counter) else None,
+                )
+            else:
+                prepared = self.strategy.prepare(state["messages"], toolset.events)
             metrics = prepared.metrics
 
             # Preflight exact token counting via OpenAI Token Counting API (timed separately)
@@ -273,9 +300,30 @@ class PilotRunner:
                     metrics.token_counter_source = "openai_api"
                     token_counter_source = "openai_api"
                 except Exception:
-                    metrics.token_counter_source = "tiktoken_estimate"
-                    token_counter_source = "tiktoken_estimate"
+                    metrics.token_counter_source = "api_failed"
+                    token_counter_source = "api_failed"
+                    metrics.token_count_latency_ms = (time.perf_counter() - tc_t0) * 1000.0
+                    compaction_steps.append(metrics)
+                    if self.max_cost_usd is not None:
+                        # Refuse request under strict budget when exact preflight count fails
+                        return {
+                            "done": True,
+                            "incomplete": True,
+                            "budget_exceeded": True,
+                            "pending_tool_calls": [],
+                        }
                 metrics.token_count_latency_ms = (time.perf_counter() - tc_t0) * 1000.0
+            else:
+                # Conservative offline fallback including instructions + tool schemas + framing margin
+                overhead_tokens = count_tokens(SYSTEM_PROMPT) + count_tokens(json.dumps(tool_schemas))
+                metrics.tokens_before = int(
+                    (count_messages_tokens(state["messages"]) + overhead_tokens) * 1.25
+                ) + 64 * len(state["messages"])
+                metrics.tokens_after = int(
+                    (count_messages_tokens(prepared.messages) + overhead_tokens) * 1.25
+                ) + 64 * len(prepared.messages)
+                metrics.token_counter_source = "tiktoken_conservative"
+                token_counter_source = "tiktoken_conservative"
 
             compaction_steps.append(metrics)
             if metrics.failed:
@@ -302,11 +350,20 @@ class PilotRunner:
                 summarization_cost += extra_cost
                 total_cost += extra_cost
 
-            # Budget reservation before issuing the LLM request
+            if metrics.budget_refused:
+                return {
+                    "done": True,
+                    "incomplete": True,
+                    "budget_exceeded": True,
+                    "pending_tool_calls": [],
+                }
+
+            # Budget reservation before issuing the LLM request (long-context + cache-write aware)
             max_out_tokens: Optional[int] = self.default_max_output_tokens
             if self.max_cost_usd is not None:
                 remaining = self.max_cost_usd - total_cost
-                worst_input_cost = (metrics.tokens_after / 1_000_000.0) * INPUT_PRICE_PER_1M
+                worst_in_rate, worst_out_rate = worst_case_rates(metrics.tokens_after)
+                worst_input_cost = (metrics.tokens_after / 1_000_000.0) * worst_in_rate
                 if remaining <= worst_input_cost:
                     return {
                         "done": True,
@@ -314,7 +371,7 @@ class PilotRunner:
                         "budget_exceeded": True,
                         "pending_tool_calls": [],
                     }
-                affordable_out = int(((remaining - worst_input_cost) / OUTPUT_PRICE_PER_1M) * 1_000_000)
+                affordable_out = int(((remaining - worst_input_cost) / worst_out_rate) * 1_000_000)
                 if affordable_out < 1:
                     return {
                         "done": True,
@@ -405,10 +462,17 @@ class PilotRunner:
             "incomplete": False,
             "budget_exceeded": False,
         }
-        final_state = compiled.invoke(
-            initial_state,
-            config={"recursion_limit": max(50, self.max_steps * 3)},
-        )
+        test_passed: Optional[bool] = None
+        try:
+            toolset.start_sandbox()
+            final_state = compiled.invoke(
+                initial_state,
+                config={"recursion_limit": max(50, self.max_steps * 3)},
+            )
+            if verification_command:
+                test_passed = toolset.run_verification(verification_command)
+        finally:
+            toolset.close()
 
         total_time = time.perf_counter() - t_start
         patch = toolset.extract_git_diff()
@@ -438,6 +502,7 @@ class PilotRunner:
             incomplete_trace=bool(final_state.get("incomplete", False)),
             budget_exceeded=bool(final_state.get("budget_exceeded", False)),
             token_counter_source=token_counter_source,
+            test_passed=test_passed,
             sandbox_mode=self.sandbox_mode,
             repo_git_sha=repo_sha,
             compaction_steps=compaction_steps,

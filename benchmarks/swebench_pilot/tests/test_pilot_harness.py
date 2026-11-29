@@ -221,16 +221,16 @@ def test_langgraph_pilot_all_strategies_against_local_repo(tmp_path: Path):
 
 
 def test_cached_and_cache_write_cost_accounting():
-    """Verify $2/1M uncached, $0.10/1M cached, $2.50/1M cache write, and $10/1M output."""
-    # 1,000,000 total input = 500k uncached + 400k cached + 100k cache_write; 200k output
+    """Verify $2/1M uncached, $0.10/1M cached, $2.50/1M cache write, and $10/1M output (<= 272K)."""
+    # 100,000 total input = 50k uncached + 40k cached + 10k cache_write; 20k output
     cost = compute_cost_usd(
-        input_tokens=1_000_000,
-        output_tokens=200_000,
-        cached_tokens=400_000,
-        cache_write_tokens=100_000,
+        input_tokens=100_000,
+        output_tokens=20_000,
+        cached_tokens=40_000,
+        cache_write_tokens=10_000,
     )
-    # 0.5*2.0 + 0.4*0.10 + 0.1*2.50 + 0.2*10.0 = 1.0 + 0.04 + 0.25 + 2.0 = 3.29
-    assert abs(cost - 3.29) < 1e-9
+    # 0.05*2.0 + 0.04*0.10 + 0.01*2.50 + 0.02*10.0 = 0.1 + 0.004 + 0.025 + 0.2 = 0.329
+    assert abs(cost - 0.329) < 1e-9
 
 
 def test_preflight_token_counter_and_summarization_cost(tmp_path: Path):
@@ -312,6 +312,8 @@ def test_cli_run_dev_dry_run_and_disposable_worktree(tmp_path: Path):
         "--max-steps", "10",
         "--max-cost-usd", "1.00",
         "--output-dir", str(out_dir),
+        "--sandbox", "host_sanitized",
+        "--allow-unsafe-host-exec",
         "--dry-run",
     ])
     assert rc == 0
@@ -404,7 +406,7 @@ def test_budget_guard_reserves_before_request_and_caps_output_tokens(tmp_path: P
         llm_client=CapturingLLM(),
         strategy=build_strategy("tracegc"),
         max_steps=1,
-        max_cost_usd=0.12,  # $0.02 remaining for output -> 2,000 output tokens (< 4096 default)
+        max_cost_usd=0.145,  # $0.125 worst-case input -> $0.02 remaining -> 2,000 output tokens (< 4096 default)
     )
     runner2.run_task("local__res-002", "Fix add()", repo_dir=repo_dir)
     assert 1999 <= seen_max_out[0] <= 2000
@@ -504,3 +506,125 @@ def test_host_sanitized_strips_api_keys_and_cli_requires_opt_in(tmp_path: Path, 
             "--output-dir", str(tmp_path / "out"),
             "--sandbox", "host_sanitized",
         ])
+
+
+def test_long_context_and_cache_write_pricing():
+    """Verify >272K long-context (2x input/cache, 1.5x output) and cache-write pricing."""
+    # Standard <= 272K: 100k uncached ($2/M) + 100k cache_write ($2.50/M) + 50k cached ($0.10/M) + 10k out ($10/M)
+    std = compute_cost_usd(
+        input_tokens=250_000,
+        output_tokens=10_000,
+        cached_tokens=50_000,
+        cache_write_tokens=100_000,
+    )
+    # 0.1*2.0 + 0.05*0.10 + 0.1*2.50 + 0.01*10.0 = 0.2 + 0.005 + 0.25 + 0.1 = 0.555
+    assert abs(std - 0.555) < 1e-9
+
+    # Long context > 272K: 300k total (100k uncached, 100k cached, 100k cache_write), 100k out
+    # Rates: uncached=$4/M, cached=$0.20/M, cache_write=$5/M, output=$15/M
+    lng = compute_cost_usd(
+        input_tokens=300_000,
+        output_tokens=100_000,
+        cached_tokens=100_000,
+        cache_write_tokens=100_000,
+    )
+    # 0.1*4.0 + 0.1*0.20 + 0.1*5.0 + 0.1*15.0 = 0.4 + 0.02 + 0.5 + 1.5 = 2.42
+    assert abs(lng - 2.42) < 1e-9
+
+
+def test_summarization_budget_refusal_and_token_count_failure(tmp_path: Path):
+    """Summarizer must be refused before calling API if budget is insufficient; token-count failure must halt under strict budget."""
+    repo_dir = tmp_path / "repo_sum_budget"
+    _init_buggy_git_repo(repo_dir)
+
+    # 1. Summarizer refused before calling summarizer_fn when budget cannot cover summarization
+    called = []
+    strat = build_strategy(
+        "llm_summarization",
+        summarizer_fn=lambda txt, max_output_tokens=None: called.append(txt) or "sum",
+        trigger_messages=0,
+        keep_recent=0,
+    )
+    prep = strat.prepare(
+        messages=[
+            {"role": "user", "content": "Fix bug"},
+            {"role": "assistant", "content": "Step 1 " * 200},
+            {"role": "assistant", "content": "Step 2 " * 200},
+        ],
+        events=[],
+        budget_remaining_usd=0.0001,
+        summarizer_token_counter=lambda txt: 100_000,  # $0.25 worst-case input > $0.0001
+    )
+    assert called == []
+    assert prep.metrics.budget_refused is True
+    assert prep.metrics.failed is True
+
+    # 2. Token-count API failure under strict budget halts cleanly before generate()
+    class FailingCountLLM(ScriptedBugFixLLM):
+        def count_input_tokens(self, instructions, messages, tools) -> int:
+            raise RuntimeError("Count endpoint 503")
+
+    llm = FailingCountLLM()
+    runner = PilotRunner(
+        llm_client=llm,
+        strategy=build_strategy("tracegc"),
+        max_steps=5,
+        max_cost_usd=1.00,
+    )
+    res = runner.run_task("local__failcount-001", "Fix add()", repo_dir=repo_dir)
+    assert res.steps == 0
+    assert res.budget_exceeded is True
+    assert res.incomplete_trace is True
+    assert res.token_counter_source == "api_failed"
+
+
+def test_list_files_rejects_path_traversal(tmp_path: Path):
+    """list_files() must reject '..' and absolute paths."""
+    import pytest
+    from benchmarks.swebench_pilot.tools import RepoToolset
+
+    repo_dir = tmp_path / "trav_repo"
+    _init_buggy_git_repo(repo_dir)
+    (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
+
+    toolset = RepoToolset(repo_dir)
+    out1 = toolset.execute("list_files", {"pattern": "../*"})
+    assert "ERROR:" in out1
+    assert "secret.txt" not in out1
+
+    out2 = toolset.execute("list_files", {"pattern": "/etc/*"})
+    assert "ERROR:" in out2
+
+
+def test_persistent_docker_container_and_preflight(tmp_path: Path, monkeypatch):
+    """Verify persistent docker run -d -> docker exec -> docker rm -f lifecycle and preflight."""
+    from benchmarks.swebench_pilot.tools import RepoToolset
+    from benchmarks.swebench_pilot.cli import verify_docker_preflight
+
+    repo_dir = tmp_path / "docker_repo"
+    _init_buggy_git_repo(repo_dir)
+
+    docker_cmds: List[List[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[0] == "docker":
+            docker_cmds.append(cmd)
+            if cmd[1] == "run" and "-d" in cmd:
+                return SimpleNamespace(returncode=0, stdout="cid_123\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="abc123\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    verify_docker_preflight("python:3.12-slim")
+    toolset = RepoToolset(repo_dir, sandbox_mode="docker", docker_image="python:3.12-slim")
+    toolset.start_sandbox()
+    toolset.execute("run_command", {"command": "pytest"})
+    assert toolset.run_verification("pytest -q") is True
+    toolset.close()
+
+    actions = [c[1] for c in docker_cmds]
+    assert "info" in actions
+    assert actions.count("run") == 2  # 1 preflight + 1 persistent -d container
+    assert actions.count("exec") == 2  # 1 run_command + 1 run_verification
+    assert "rm" in actions

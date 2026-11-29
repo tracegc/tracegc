@@ -1,24 +1,50 @@
 """OpenAI Responses API client wrapper for GPT-6.2 Sol.
 
-Pricing (per 1M tokens):
+Standard pricing (<= 272K input tokens, per 1M tokens):
   - Standard uncached input: $2.00
   - Cached input:            $0.10
-  - Cache write (if billed): configurable (defaults to $2.50 when reported)
+  - Cache write (30m):       $2.50
   - Output:                  $10.00
+
+Long-context pricing (> 272K input tokens):
+  - Input & cache rates double (2.0x): $4.00 uncached, $0.20 cached, $5.00 cache write
+  - Output rate increases 1.5x:        $15.00
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 MODEL_NAME = "gpt-6.2-sol"
 REASONING_EFFORT = "medium"
+LONG_CONTEXT_THRESHOLD = 272_000
+
 INPUT_PRICE_PER_1M = 2.0
 CACHED_INPUT_PRICE_PER_1M = 0.10
 CACHE_WRITE_PRICE_PER_1M = 2.50
 OUTPUT_PRICE_PER_1M = 10.0
+
+SUMMARIZER_INSTRUCTIONS = (
+    "Summarize the earlier coding-agent steps concisely, preserving file paths, "
+    "errors, test results, and decisions made."
+)
+
+
+def pricing_multipliers(input_tokens: int) -> Tuple[float, float]:
+    """Return (input_cache_multiplier, output_multiplier) for standard vs >272K long-context."""
+    if input_tokens > LONG_CONTEXT_THRESHOLD:
+        return 2.0, 1.5
+    return 1.0, 1.0
+
+
+def worst_case_rates(input_tokens: int) -> Tuple[float, float]:
+    """Return conservative (worst_in_per_1m, worst_out_per_1m) including cache-write and long-context."""
+    in_mult, out_mult = pricing_multipliers(input_tokens)
+    worst_in = max(INPUT_PRICE_PER_1M, CACHE_WRITE_PRICE_PER_1M) * in_mult
+    worst_out = OUTPUT_PRICE_PER_1M * out_mult
+    return worst_in, worst_out
 
 
 def compute_cost_usd(
@@ -28,13 +54,14 @@ def compute_cost_usd(
     cache_write_tokens: int = 0,
     cache_write_price_per_1m: float = CACHE_WRITE_PRICE_PER_1M,
 ) -> float:
-    """Compute API cost in USD for GPT-6.2 Sol including cached input and cache writes."""
+    """Compute API cost in USD for GPT-6.2 Sol including cached input, cache writes, and >272K tier."""
+    in_mult, out_mult = pricing_multipliers(input_tokens)
     uncached_input = max(0, input_tokens - cached_tokens - cache_write_tokens)
     return (
-        (uncached_input / 1_000_000.0) * INPUT_PRICE_PER_1M
-        + (cached_tokens / 1_000_000.0) * CACHED_INPUT_PRICE_PER_1M
-        + (cache_write_tokens / 1_000_000.0) * cache_write_price_per_1m
-        + (output_tokens / 1_000_000.0) * OUTPUT_PRICE_PER_1M
+        (uncached_input / 1_000_000.0) * (INPUT_PRICE_PER_1M * in_mult)
+        + (cached_tokens / 1_000_000.0) * (CACHED_INPUT_PRICE_PER_1M * in_mult)
+        + (cache_write_tokens / 1_000_000.0) * (cache_write_price_per_1m * in_mult)
+        + (output_tokens / 1_000_000.0) * (OUTPUT_PRICE_PER_1M * out_mult)
     )
 
 
@@ -158,6 +185,16 @@ class OpenAIResponsesClient:
         )
         return int(getattr(resp, "input_tokens", 0) or 0)
 
+    def count_summarization_tokens(self, transcript: str) -> int:
+        """Count exact Responses API input tokens for a summarization call."""
+        resp = self.client.responses.input_tokens.count(
+            model=self.model,
+            instructions=SUMMARIZER_INSTRUCTIONS,
+            input=transcript,
+            reasoning={"effort": self.reasoning_effort},
+        )
+        return int(getattr(resp, "input_tokens", 0) or 0)
+
     def generate(
         self,
         instructions: str,
@@ -200,17 +237,21 @@ class OpenAIResponsesClient:
             raw_output=list(getattr(resp, "output", []) or []),
         )
 
-    def summarize(self, transcript: str) -> SummarizationResult:
+    def summarize(
+        self,
+        transcript: str,
+        max_output_tokens: Optional[int] = None,
+    ) -> SummarizationResult:
         """Summarizer callback for llm_summarization baseline, returning usage and cost."""
-        resp = self.client.responses.create(
-            model=self.model,
-            instructions=(
-                "Summarize the earlier coding-agent steps concisely, preserving file paths, "
-                "errors, test results, and decisions made."
-            ),
-            input=transcript,
-            reasoning={"effort": self.reasoning_effort},
-        )
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "instructions": SUMMARIZER_INSTRUCTIONS,
+            "input": transcript,
+            "reasoning": {"effort": self.reasoning_effort},
+        }
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+        resp = self.client.responses.create(**kwargs)
         in_tok, out_tok, cached_tok, cache_write_tok = _extract_usage(getattr(resp, "usage", None))
         return SummarizationResult(
             text=getattr(resp, "output_text", "") or "",
