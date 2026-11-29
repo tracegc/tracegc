@@ -173,7 +173,7 @@ class SessionResult:
             "run_index": self.run_index,
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
-            "cache_retention_policy": "30m_default",
+            "cache_retention_policy": "provider_default",
             "prompt_version": self.prompt_version,
             "repo_git_sha": self.repo_git_sha,
             "sandbox_mode": self.sandbox_mode,

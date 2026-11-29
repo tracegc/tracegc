@@ -108,3 +108,26 @@ def test_single_node_self_loop_collapsed():
     assert len(receipt_ids) == 1
     assert "A" in graph.pruned
     assert ("A", "A") not in [(s, d) for s, d, t in graph.edges if t == "sequence"]
+
+
+def test_many_small_cycles_linear_scaling():
+    """2,000 independent 2-node cycles (4,000 nodes) must collapse in O(N+E) without quadratic edge rebuilds."""
+    import time
+
+    graph = StateGraph()
+    num_cycles = 2_000
+    for i in range(num_cycles):
+        a = f"a{i}"
+        b = f"b{i}"
+        graph.add_node({"id": a, "type": "decision", "timestamp": i * 2})
+        graph.add_node({"id": b, "type": "decision", "timestamp": i * 2 + 1})
+        graph.add_edge(a, b, "sequence")
+        graph.add_edge(b, a, "sequence")
+
+    t0 = time.perf_counter()
+    receipt_ids = collapse_cycles(graph)
+    dt = time.perf_counter() - t0
+
+    assert len(receipt_ids) == num_cycles
+    assert len(graph.pruned) == num_cycles * 2
+    assert dt < 2.0, f"Collapsing {num_cycles} small cycles took too long: {dt:.3f}s"

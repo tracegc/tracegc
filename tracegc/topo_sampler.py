@@ -98,7 +98,8 @@ def collapse_cycles(graph: StateGraph) -> List[str]:
         return []
 
     receipt_ids: List[str] = []
-    for component in sccs:
+    collapsed_node_to_scc: Dict[str, int] = {}
+    for scc_idx, component in enumerate(sccs):
         # Check if any member of the cycle is protected
         protected_in_cycle = [
             mid for mid in component
@@ -130,19 +131,23 @@ def collapse_cycles(graph: StateGraph) -> List[str]:
         # Connect receipt to the earliest member (by timestamp) to preserve order
         earliest = min(member_ids, key=lambda mid: graph.nodes[mid]["timestamp"])
         graph.add_edge(receipt_id, earliest, "sequence")
-        # Mark all original members as pruned and clean reverse lookup cache
+        # Mark all original members as pruned
         for nid in component:
+            collapsed_node_to_scc[nid] = scc_idx
             graph.prune_reasons[nid] = "collapsed into cycle cluster"
             graph.mark_pruned(nid)
-            if nid in graph._rev:
-                del graph._rev[nid]
-        # Remove edges where both src and dst are inside the component once
+
+    # Remove intra-SCC edges and rebuild lookup caches once in O(N + E)
+    if collapsed_node_to_scc:
         graph.edges = [
             (src, dst, typ)
             for (src, dst, typ) in graph.edges
-            if not (src in component and dst in component)
+            if not (
+                src in collapsed_node_to_scc
+                and dst in collapsed_node_to_scc
+                and collapsed_node_to_scc[src] == collapsed_node_to_scc[dst]
+            )
         ]
-        # After removal, rebuild reverse and forward lookup caches for remaining edges
         graph._rev.clear()
         graph._forward.clear()
         for src, dst, typ in graph.edges:

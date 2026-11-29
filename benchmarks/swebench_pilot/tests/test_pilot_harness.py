@@ -664,9 +664,18 @@ def test_real_docker_sandbox_end_to_end(tmp_path: Path):
     from benchmarks.swebench_pilot.cli import verify_docker_preflight
     from benchmarks.swebench_pilot.tools import RepoToolset
 
-    info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
+    info = subprocess.run(
+        ["docker", "info", "--format", "{{.OSType}}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
     if info.returncode != 0:
-        pytest.skip("Docker daemon not running; skipping real Docker smoke test")
+        pytest.skip("Docker daemon unavailable")
+    if info.stdout.strip().lower() != "linux":
+        pytest.skip(
+            f"Linux Docker image test requires Linux containers; detected {info.stdout.strip()!r}"
+        )
 
     # Ensure tracegc-pilot-dev:latest is built if not present
     img_check = subprocess.run(
@@ -690,6 +699,13 @@ def test_real_docker_sandbox_end_to_end(tmp_path: Path):
     toolset = RepoToolset(repo_dir, sandbox_mode="docker", docker_image="tracegc-pilot-dev:latest")
     try:
         toolset.start_sandbox()
+        # Verify unprivileged container can create and delete files inside /workspace
+        out_write = toolset.execute(
+            "run_command",
+            {"command": "python -c \"import pathlib; p=pathlib.Path('/workspace/.write_probe'); p.write_text('ok'); p.unlink(); print('WRITE_OK')\""},
+        )
+        assert "exit_code=0" in out_write
+        assert "WRITE_OK" in out_write
         # Verify failing test inside container, edit file, verify passing test + git diff
         out_fail = toolset.execute("run_command", {"command": "python -m pytest test_calc.py"})
         assert "exit_code=1" in out_fail
