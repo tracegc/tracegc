@@ -1,0 +1,205 @@
+"""Single-run development CLI for the LangGraph + SWE-bench Lite pilot."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional
+
+from .llm import MODEL_NAME, REASONING_EFFORT, OpenAIResponsesClient
+from .runner import PROMPT_VERSION, PilotRunner, write_prediction_jsonl
+from .strategies import STRATEGIES, build_strategy
+from .tools import get_tool_schemas
+
+CLI_STRATEGIES = tuple(STRATEGIES) + ("tracegc",)
+
+
+@contextmanager
+def disposable_git_worktree(repo_dir: Path) -> Iterator[Path]:
+    """Create a detached disposable git worktree and always clean it up on exit."""
+    repo_dir = repo_dir.resolve()
+    worktree_root = Path(tempfile.gettempdir()) / f"tracegc_wt_{uuid.uuid4().hex[:10]}"
+    proc = subprocess.run(
+        ["git", "worktree", "add", "--detach", str(worktree_root), "HEAD"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to create disposable git worktree: {proc.stderr.strip()}")
+    try:
+        yield worktree_root
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(worktree_root)],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if worktree_root.exists():
+            shutil.rmtree(worktree_root, ignore_errors=True)
+
+
+def load_task_file(task_path: Path) -> Dict[str, Any]:
+    """Load and validate a development task JSON file."""
+    data = json.loads(task_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Task file must contain a JSON object.")
+    instance_id = data.get("instance_id") or data.get("task_id")
+    problem = data.get("problem_statement")
+    if not instance_id or not isinstance(instance_id, str):
+        raise ValueError("Task JSON must contain a non-empty string 'instance_id' (or 'task_id').")
+    if not problem or not isinstance(problem, str):
+        raise ValueError("Task JSON must contain a non-empty string 'problem_statement'.")
+    return {
+        "instance_id": instance_id,
+        "problem_statement": problem,
+        "test_command": data.get("test_command"),
+    }
+
+
+def run_dev(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    task_path = Path(args.task).resolve()
+    output_dir = Path(args.output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not (repo_dir / ".git").exists():
+        raise ValueError(f"--repo is not a git repository: {repo_dir}")
+
+    task = load_task_file(task_path)
+
+    # Validate strategy construction (offline-safe summarizer placeholder for dry-run)
+    if args.dry_run:
+        strategy = build_strategy(
+            args.strategy,
+            summarizer_fn=(lambda txt: "") if args.strategy == "llm_summarization" else None,
+        )
+        with disposable_git_worktree(repo_dir) as wt:
+            tools = get_tool_schemas(include_receipt_tool=strategy.enable_receipt_tool)
+            summary = {
+                "dry_run": True,
+                "instance_id": task["instance_id"],
+                "strategy": strategy.name,
+                "is_ablation": strategy.is_ablation,
+                "model": MODEL_NAME,
+                "reasoning_effort": REASONING_EFFORT,
+                "prompt_version": PROMPT_VERSION,
+                "max_steps": args.max_steps,
+                "max_cost_usd": args.max_cost_usd,
+                "worktree_verified": wt.exists(),
+                "tool_names": [t["name"] for t in tools],
+            }
+            (output_dir / "session_summary.json").write_text(
+                json.dumps(summary, indent=2), encoding="utf-8"
+            )
+            print(json.dumps(summary, indent=2))
+        return 0
+
+    if not os.environ.get("OPENAI_API_KEY"):
+        raise RuntimeError("OPENAI_API_KEY environment variable is required for live runs.")
+
+    client = OpenAIResponsesClient()
+    strategy = build_strategy(
+        args.strategy,
+        summarizer_fn=client.summarize if args.strategy == "llm_summarization" else None,
+    )
+    runner = PilotRunner(
+        llm_client=client,
+        strategy=strategy,
+        max_steps=args.max_steps,
+        max_cost_usd=args.max_cost_usd,
+    )
+
+    with disposable_git_worktree(repo_dir) as wt:
+        result = runner.run_task(
+            instance_id=task["instance_id"],
+            problem_statement=task["problem_statement"],
+            repo_dir=wt,
+            run_index=args.run_index,
+        )
+
+        # Optional post-run verification test command inside the modified worktree
+        test_passed: Optional[bool] = None
+        if task.get("test_command"):
+            proc = subprocess.run(
+                task["test_command"],
+                cwd=str(wt),
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            test_passed = proc.returncode == 0
+
+    # Persist artifacts outside the disposable worktree
+    (output_dir / "final.patch").write_text(result.model_patch, encoding="utf-8")
+    write_prediction_jsonl([result], output_dir / "predictions.jsonl")
+
+    telemetry = result.to_telemetry_record()
+    telemetry["test_passed"] = test_passed
+    with (output_dir / "telemetry.jsonl").open("w", encoding="utf-8") as f:
+        f.write(json.dumps(telemetry) + "\n")
+
+    summary = {
+        "dry_run": False,
+        **telemetry,
+        "step_metrics": [
+            {
+                "strategy": s.strategy,
+                "tokens_before": s.tokens_before,
+                "tokens_after": s.tokens_after,
+                "reduction_pct": round(s.reduction_pct, 2),
+                "compaction_latency_ms": round(s.compaction_latency_ms, 4),
+                "token_counter_source": s.token_counter_source,
+                "extra_cost_usd": round(s.extra_cost_usd, 6),
+                "failed": s.failed,
+            }
+            for s in result.compaction_steps
+        ],
+    }
+    (output_dir / "session_summary.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(telemetry, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks.swebench_pilot.cli",
+        description="LangGraph + SWE-bench Lite development CLI for TraceGC.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    dev_p = sub.add_parser("run-dev", help="Run a single development bug-fixing task.")
+    dev_p.add_argument("--repo", required=True, help="Path to local git repository.")
+    dev_p.add_argument("--task", required=True, help="Path to task JSON file.")
+    dev_p.add_argument("--strategy", required=True, choices=CLI_STRATEGIES)
+    dev_p.add_argument("--max-steps", type=int, default=10)
+    dev_p.add_argument("--max-cost-usd", type=float, default=1.00)
+    dev_p.add_argument("--run-index", type=int, default=1)
+    dev_p.add_argument("--output-dir", required=True, help="Directory for patch & telemetry output.")
+    dev_p.add_argument("--dry-run", action="store_true", help="Validate config & worktree without API calls.")
+    dev_p.set_defaults(func=run_dev)
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

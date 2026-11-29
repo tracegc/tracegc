@@ -1,0 +1,378 @@
+"""LangGraph coding-agent runner and telemetry collector for the SWE-bench pilot."""
+
+from __future__ import annotations
+
+import json
+import statistics
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from .llm import MODEL_NAME, REASONING_EFFORT, ResponsesClient, compute_cost_usd
+from .strategies import CompactionStepMetrics, ContextStrategy
+from .tools import RepoToolset, get_tool_schemas
+
+PROMPT_VERSION = "v1.0"
+SYSTEM_PROMPT = (
+    "You are a Python software engineer fixing a bug in a local repository. "
+    "Use the provided tools to inspect files, reproduce the bug with tests, "
+    "apply a minimal fix, and verify tests pass before finishing."
+)
+
+
+def _percentile(values: List[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    k = (len(ordered) - 1) * (pct / 100.0)
+    f = int(k)
+    c = min(f + 1, len(ordered) - 1)
+    if f == c:
+        return ordered[f]
+    return ordered[f] + (ordered[c] - ordered[f]) * (k - f)
+
+
+def _get_repo_head_sha(repo_dir: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+    except Exception:
+        return "unknown"
+
+
+class AgentState(TypedDict):
+    messages: List[Dict[str, Any]]
+    step_count: int
+    pending_tool_calls: List[Dict[str, Any]]
+    done: bool
+    incomplete: bool
+    budget_exceeded: bool
+
+
+@dataclass
+class SessionResult:
+    instance_id: str
+    strategy: str
+    is_ablation: bool
+    run_index: int
+    model_patch: str
+    final_response: str
+    steps: int
+    total_time_s: float
+    total_input_tokens: int
+    total_output_tokens: int
+    total_cached_tokens: int
+    total_cache_write_tokens: int
+    api_cost_usd: float
+    summarization_cost_usd: float
+    failed_compactions: int
+    incomplete_trace: bool
+    budget_exceeded: bool
+    token_counter_source: str
+    repo_git_sha: str = "unknown"
+    prompt_version: str = PROMPT_VERSION
+    model: str = MODEL_NAME
+    reasoning_effort: str = REASONING_EFFORT
+    compaction_steps: List[CompactionStepMetrics] = field(default_factory=list)
+
+    @property
+    def median_compaction_ms(self) -> float:
+        latencies = [s.compaction_latency_ms for s in self.compaction_steps]
+        return statistics.median(latencies) if latencies else 0.0
+
+    @property
+    def p95_compaction_ms(self) -> float:
+        latencies = [s.compaction_latency_ms for s in self.compaction_steps]
+        return _percentile(latencies, 95.0)
+
+    @property
+    def avg_reduction_pct(self) -> float:
+        if not self.compaction_steps:
+            return 0.0
+        before = sum(s.tokens_before for s in self.compaction_steps)
+        after = sum(s.tokens_after for s in self.compaction_steps)
+        if before <= 0:
+            return 0.0
+        return ((before - after) / before) * 100.0
+
+    def to_prediction_record(self, model_name: Optional[str] = None) -> Dict[str, Any]:
+        """Format for official SWE-bench predictions.jsonl evaluation."""
+        m = model_name or self.model
+        return {
+            "instance_id": self.instance_id,
+            "model_name_or_path": f"{m}__{self.strategy}__run{self.run_index}",
+            "model_patch": self.model_patch,
+        }
+
+    def to_telemetry_record(self) -> Dict[str, Any]:
+        return {
+            "instance_id": self.instance_id,
+            "strategy": self.strategy,
+            "is_ablation": self.is_ablation,
+            "run_index": self.run_index,
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
+            "prompt_version": self.prompt_version,
+            "repo_git_sha": self.repo_git_sha,
+            "token_counter_source": self.token_counter_source,
+            "steps": self.steps,
+            "total_time_s": round(self.total_time_s, 4),
+            "total_input_tokens": self.total_input_tokens,
+            "total_output_tokens": self.total_output_tokens,
+            "total_cached_tokens": self.total_cached_tokens,
+            "total_cache_write_tokens": self.total_cache_write_tokens,
+            "api_cost_usd": round(self.api_cost_usd, 6),
+            "summarization_cost_usd": round(self.summarization_cost_usd, 6),
+            "avg_reduction_pct": round(self.avg_reduction_pct, 2),
+            "median_compaction_ms": round(self.median_compaction_ms, 4),
+            "p95_compaction_ms": round(self.p95_compaction_ms, 4),
+            "failed_compactions": self.failed_compactions,
+            "incomplete_trace": self.incomplete_trace,
+            "budget_exceeded": self.budget_exceeded,
+            "has_patch": bool(self.model_patch.strip()),
+        }
+
+
+def write_prediction_jsonl(results: List[SessionResult], output_path: str | Path) -> Path:
+    """Write SWE-bench predictions.jsonl."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8") as f:
+        for res in results:
+            f.write(json.dumps(res.to_prediction_record()) + "\n")
+    return out
+
+
+class PilotRunner:
+    """Runs a LangGraph ReAct coding agent with a chosen context-management strategy."""
+
+    def __init__(
+        self,
+        llm_client: ResponsesClient,
+        strategy: ContextStrategy,
+        max_steps: int = 20,
+        max_cost_usd: Optional[float] = None,
+        command_timeout: int = 30,
+    ) -> None:
+        self.llm_client = llm_client
+        self.strategy = strategy
+        self.max_steps = max_steps
+        self.max_cost_usd = max_cost_usd
+        self.command_timeout = command_timeout
+
+    def run_task(
+        self,
+        instance_id: str,
+        problem_statement: str,
+        repo_dir: str | Path,
+        run_index: int = 1,
+    ) -> SessionResult:
+        t_start = time.perf_counter()
+        repo_path = Path(repo_dir).resolve()
+        repo_sha = _get_repo_head_sha(repo_path)
+        toolset = RepoToolset(repo_dir=repo_path, command_timeout=self.command_timeout)
+        toolset.record_initial_requirement(problem_statement)
+        tool_schemas = get_tool_schemas(include_receipt_tool=self.strategy.enable_receipt_tool)
+
+        compaction_steps: List[CompactionStepMetrics] = []
+        total_in = 0
+        total_out = 0
+        total_cached = 0
+        total_cache_write = 0
+        total_cost = 0.0
+        summarization_cost = 0.0
+        failed_compactions = 0
+        final_text = ""
+        count_fn = getattr(self.llm_client, "count_input_tokens", None)
+        token_counter_source = "openai_api" if callable(count_fn) else "tiktoken_estimate"
+
+        def agent_node(state: AgentState) -> Dict[str, Any]:
+            nonlocal total_in, total_out, total_cached, total_cache_write
+            nonlocal total_cost, summarization_cost, failed_compactions, final_text
+            nonlocal token_counter_source
+
+            if state["step_count"] >= self.max_steps:
+                return {"done": True, "incomplete": True, "pending_tool_calls": []}
+
+            if self.max_cost_usd is not None and total_cost >= self.max_cost_usd:
+                return {
+                    "done": True,
+                    "incomplete": True,
+                    "budget_exceeded": True,
+                    "pending_tool_calls": [],
+                }
+
+            prepared = self.strategy.prepare(state["messages"], toolset.events)
+            metrics = prepared.metrics
+
+            # Preflight exact token counting via OpenAI Token Counting API when available
+            if callable(count_fn):
+                try:
+                    metrics.tokens_before = int(
+                        count_fn(
+                            instructions=SYSTEM_PROMPT,
+                            messages=state["messages"],
+                            tools=tool_schemas,
+                        )
+                    )
+                    metrics.tokens_after = int(
+                        count_fn(
+                            instructions=SYSTEM_PROMPT,
+                            messages=prepared.messages,
+                            tools=tool_schemas,
+                        )
+                    )
+                    metrics.token_counter_source = "openai_api"
+                    token_counter_source = "openai_api"
+                except Exception:
+                    metrics.token_counter_source = "tiktoken_estimate"
+                    token_counter_source = "tiktoken_estimate"
+
+            compaction_steps.append(metrics)
+            if metrics.failed:
+                failed_compactions += 1
+            if prepared.graph is not None:
+                toolset.active_graph = prepared.graph
+
+            # Include extra summarization call tokens and cost (e.g. llm_summarization)
+            if metrics.extra_input_tokens or metrics.extra_output_tokens or metrics.extra_cost_usd:
+                total_in += metrics.extra_input_tokens
+                total_out += metrics.extra_output_tokens
+                total_cached += metrics.extra_cached_tokens
+                total_cache_write += metrics.extra_cache_write_tokens
+                extra_cost = (
+                    metrics.extra_cost_usd
+                    if metrics.extra_cost_usd > 0
+                    else compute_cost_usd(
+                        metrics.extra_input_tokens,
+                        metrics.extra_output_tokens,
+                        metrics.extra_cached_tokens,
+                        metrics.extra_cache_write_tokens,
+                    )
+                )
+                summarization_cost += extra_cost
+                total_cost += extra_cost
+
+            if self.max_cost_usd is not None and total_cost >= self.max_cost_usd:
+                return {
+                    "done": True,
+                    "incomplete": True,
+                    "budget_exceeded": True,
+                    "pending_tool_calls": [],
+                }
+
+            resp = self.llm_client.generate(
+                instructions=SYSTEM_PROMPT,
+                messages=prepared.messages,
+                tools=tool_schemas,
+            )
+            total_in += resp.input_tokens
+            total_out += resp.output_tokens
+            total_cached += resp.cached_tokens
+            total_cache_write += resp.cache_write_tokens
+            total_cost += compute_cost_usd(
+                resp.input_tokens,
+                resp.output_tokens,
+                resp.cached_tokens,
+                resp.cache_write_tokens,
+            )
+
+            pending = [
+                {"call_id": tc.call_id, "name": tc.name, "arguments": tc.arguments}
+                for tc in resp.tool_calls
+            ]
+            assistant_msg: Dict[str, Any] = {
+                "role": "assistant",
+                "content": resp.text,
+            }
+            if pending:
+                assistant_msg["tool_calls"] = pending
+            else:
+                final_text = resp.text
+
+            return {
+                "messages": state["messages"] + [assistant_msg],
+                "step_count": state["step_count"] + 1,
+                "pending_tool_calls": pending,
+                "done": not bool(pending),
+            }
+
+        def tools_node(state: AgentState) -> Dict[str, Any]:
+            tool_messages: List[Dict[str, Any]] = []
+            for tc in state["pending_tool_calls"]:
+                output = toolset.execute(tc["name"], tc["arguments"])
+                tool_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["call_id"],
+                        "content": output,
+                    }
+                )
+            return {
+                "messages": state["messages"] + tool_messages,
+                "pending_tool_calls": [],
+            }
+
+        def route_after_agent(state: AgentState) -> str:
+            if state["done"] or not state["pending_tool_calls"]:
+                return END
+            return "tools"
+
+        graph = StateGraph(AgentState)
+        graph.add_node("agent", agent_node)
+        graph.add_node("tools", tools_node)
+        graph.add_edge(START, "agent")
+        graph.add_conditional_edges("agent", route_after_agent, {"tools": "tools", END: END})
+        graph.add_edge("tools", "agent")
+        compiled = graph.compile()
+
+        initial_state: AgentState = {
+            "messages": [{"role": "user", "content": problem_statement}],
+            "step_count": 0,
+            "pending_tool_calls": [],
+            "done": False,
+            "incomplete": False,
+            "budget_exceeded": False,
+        }
+        final_state = compiled.invoke(
+            initial_state,
+            config={"recursion_limit": max(50, self.max_steps * 3)},
+        )
+
+        total_time = time.perf_counter() - t_start
+        patch = toolset.extract_git_diff()
+
+        return SessionResult(
+            instance_id=instance_id,
+            strategy=self.strategy.name,
+            is_ablation=self.strategy.is_ablation,
+            run_index=run_index,
+            model_patch=patch,
+            final_response=final_text,
+            steps=final_state["step_count"],
+            total_time_s=total_time,
+            total_input_tokens=total_in,
+            total_output_tokens=total_out,
+            total_cached_tokens=total_cached,
+            total_cache_write_tokens=total_cache_write,
+            api_cost_usd=total_cost,
+            summarization_cost_usd=summarization_cost,
+            failed_compactions=failed_compactions,
+            incomplete_trace=bool(final_state.get("incomplete", False)),
+            budget_exceeded=bool(final_state.get("budget_exceeded", False)),
+            token_counter_source=token_counter_source,
+            repo_git_sha=repo_sha,
+            compaction_steps=compaction_steps,
+        )
