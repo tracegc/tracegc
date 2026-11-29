@@ -644,6 +644,9 @@ def test_docker_user_posix_uid_gid_mapping(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(Path, "stat", lambda self: SimpleNamespace(st_uid=0, st_gid=0))
     with pytest.raises(RuntimeError, match="root-owned"):
         _default_docker_user(repo_dir, os_name="posix")
+    # host_sanitized mode must not invoke POSIX UID check or reject root-owned dirs
+    host_ts = RepoToolset(repo_dir, sandbox_mode="host_sanitized")
+    assert host_ts.docker_user is None
 
 
 def test_summarization_token_count_latency_separated():

@@ -136,7 +136,7 @@ class RepoToolset:
         docker_user: Optional[str] = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
-        if docker_user is None:
+        if docker_user is None and sandbox_mode == "docker":
             docker_user = _default_docker_user(self.repo_dir)
         self.command_timeout = command_timeout
         self.sandbox_mode: SandboxMode = sandbox_mode
