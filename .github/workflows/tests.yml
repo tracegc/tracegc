@@ -29,8 +29,8 @@ jobs:
       - name: Install dependencies and monorepo packages
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest hypothesis mcp langgraph langchain-core
-          python -m pip install -e .
+          python -m pip install mcp
+          python -m pip install -e ".[pilot,test]"
           python -m pip install -e ./tracegc-storage
           python -m pip install -e ./tracegc-mcp
           python -m pip install -e ./tracegc-crewai
@@ -38,4 +38,4 @@ jobs:
 
       - name: Run test suite across monorepo
         run: |
-          pytest -v
+          python -m pytest -v

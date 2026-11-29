@@ -41,6 +41,15 @@ test = [
     "pytest>=7.0.0",
     "hypothesis>=6.0.0"
 ]
+pilot = [
+    "langgraph>=0.2.0",
+    "langchain-core>=0.3.0",
+    "openai>=1.0.0",
+    "tiktoken>=0.7.0"
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
 
 [tool.setuptools]
 packages = ["tracegc", "tracegc.store", "tracegc.benchmark", "tracegc.benchmark.fixtures"]

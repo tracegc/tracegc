@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from tracegc.receipts import get_receipt as tracegc_get_receipt
+
+SandboxMode = Literal["docker", "host_sanitized"]
+
+_SENSITIVE_ENV_FRAGMENTS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIALS")
+
+
+def _sanitized_env() -> Dict[str, str]:
+    """Return a copy of os.environ with API keys, tokens, and secrets stripped."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not any(frag in k.upper() for frag in _SENSITIVE_ENV_FRAGMENTS)
+    }
 
 
 BASE_TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -100,13 +115,32 @@ def get_tool_schemas(include_receipt_tool: bool = False) -> List[Dict[str, Any]]
 class RepoToolset:
     """Executes repository tools inside *repo_dir* and records structured TraceGC events."""
 
-    def __init__(self, repo_dir: str | Path, command_timeout: int = 30) -> None:
+    def __init__(
+        self,
+        repo_dir: str | Path,
+        command_timeout: int = 30,
+        sandbox_mode: SandboxMode = "host_sanitized",
+        docker_image: str = "python:3.12-slim",
+    ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.command_timeout = command_timeout
+        self.sandbox_mode: SandboxMode = sandbox_mode
+        self.docker_image = docker_image
         self.events: List[Dict[str, Any]] = []
         self.active_graph: Any = None
         self._seq = 0
         self._last_event_id: Optional[str] = None
+        self.base_sha = self._capture_base_sha()
+
+    def _capture_base_sha(self) -> Optional[str]:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(self.repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else None
 
     def _next_id(self, prefix: str) -> str:
         self._seq += 1
@@ -133,6 +167,17 @@ class RepoToolset:
             }
         )
 
+    def record_decision(self, content: str) -> str:
+        """Record an assistant decision/reasoning narrative event in the trace."""
+        return self._append_event(
+            {
+                "id": self._next_id("dec"),
+                "type": "decision",
+                "timestamp": self._next_ts(),
+                "content": content,
+            }
+        )
+
     def _resolve_safe_path(self, rel_path: str) -> Path:
         target = (self.repo_dir / rel_path).resolve()
         if self.repo_dir != target and self.repo_dir not in target.parents:
@@ -140,7 +185,7 @@ class RepoToolset:
         return target
 
     def execute(self, name: str, arguments: Dict[str, Any]) -> str:
-        """Execute a named tool and record structured TraceGC events."""
+        """Execute a named tool and record complete structured TraceGC events."""
         call_id = self._append_event(
             {
                 "id": self._next_id("tc"),
@@ -159,17 +204,15 @@ class RepoToolset:
                     arguments["path"],
                     int(arguments["start_line"]),
                     int(arguments["end_line"]),
-                    call_id=call_id,
                 )
             elif name == "edit_file":
                 output = self._edit_file(
                     arguments["path"],
                     arguments["old_text"],
                     arguments["new_text"],
-                    call_id=call_id,
                 )
             elif name == "run_command":
-                output = self._run_command(arguments["command"], call_id=call_id)
+                output = self._run_command(arguments["command"])
             elif name == "get_receipt":
                 output = self._get_receipt(arguments["node_id"])
             else:
@@ -192,7 +235,7 @@ class RepoToolset:
                 "type": "tool_result",
                 "timestamp": self._next_ts(),
                 "call_id": call_id,
-                "result": output[:2000],
+                "result": output,
             }
         )
         return output
@@ -207,7 +250,7 @@ class RepoToolset:
             return "(no matching files)"
         return "\n".join(matches[:200])
 
-    def _read_file(self, rel_path: str, start_line: int, end_line: int, call_id: str) -> str:
+    def _read_file(self, rel_path: str, start_line: int, end_line: int) -> str:
         path = self._resolve_safe_path(rel_path)
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
@@ -215,18 +258,21 @@ class RepoToolset:
         start_idx = max(0, start_line - 1)
         end_idx = min(len(lines), end_line)
         snippet = "\n".join(f"{i + 1}: {lines[i]}" for i in range(start_idx, end_idx))
+        body = snippet or "(empty range)"
         self._append_event(
             {
                 "id": self._next_id("fr"),
                 "type": "file_read",
                 "timestamp": self._next_ts(),
                 "path": rel_path.replace("\\", "/"),
-                "content": f"Read {rel_path}:{start_line}-{end_line}",
+                "start_line": start_line,
+                "end_line": end_line,
+                "content": f"Read {rel_path}:{start_line}-{end_line}\n{body}",
             }
         )
-        return snippet or "(empty range)"
+        return body
 
-    def _edit_file(self, rel_path: str, old_text: str, new_text: str, call_id: str) -> str:
+    def _edit_file(self, rel_path: str, old_text: str, new_text: str) -> str:
         path = self._resolve_safe_path(rel_path)
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
@@ -248,15 +294,42 @@ class RepoToolset:
         )
         return f"Successfully updated {rel_path} (diff_hash={diff_hash})"
 
-    def _run_command(self, command: str, call_id: str) -> str:
-        proc = subprocess.run(
-            command,
-            cwd=str(self.repo_dir),
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=self.command_timeout,
-        )
+    def _run_command(self, command: str) -> str:
+        if self.sandbox_mode == "docker":
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--memory",
+                    "2g",
+                    "--cpus",
+                    "2",
+                    "-v",
+                    f"{self.repo_dir}:/workspace",
+                    "-w",
+                    "/workspace",
+                    self.docker_image,
+                    "sh",
+                    "-c",
+                    command,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=self.command_timeout,
+            )
+        else:
+            proc = subprocess.run(
+                command,
+                cwd=str(self.repo_dir),
+                shell=True,
+                env=_sanitized_env(),
+                capture_output=True,
+                text=True,
+                timeout=self.command_timeout,
+            )
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         cmd_id = self._append_event(
             {
@@ -274,7 +347,7 @@ class RepoToolset:
                     "id": self._next_id("err"),
                     "type": "error",
                     "timestamp": self._next_ts(),
-                    "message": combined[-500:] if combined else f"Command failed with exit {proc.returncode}",
+                    "message": combined if combined else f"Command failed with exit {proc.returncode}",
                     "related_to": cmd_id,
                 }
             )
@@ -290,12 +363,42 @@ class RepoToolset:
             return f"Receipt not found: {node_id}"
 
     def extract_git_diff(self) -> str:
-        """Return the unified git diff of uncommitted changes in repo_dir."""
-        proc = subprocess.run(
-            ["git", "diff"],
-            cwd=str(self.repo_dir),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        return proc.stdout
+        """Return full unified diff against base_sha, including untracked, staged, deleted, and committed changes."""
+        if not self.base_sha:
+            proc = subprocess.run(
+                ["git", "diff"],
+                cwd=str(self.repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return proc.stdout
+
+        fd, tmp_index = tempfile.mkstemp(prefix="tracegc_idx_")
+        os.close(fd)
+        # Remove the empty 0-byte placeholder so git creates a valid index file
+        os.unlink(tmp_index)
+        env = dict(os.environ)
+        env["GIT_INDEX_FILE"] = tmp_index
+        try:
+            subprocess.run(
+                ["git", "add", "-A"],
+                cwd=str(self.repo_dir),
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            proc = subprocess.run(
+                ["git", "diff", "--cached", "--binary", self.base_sha],
+                cwd=str(self.repo_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return proc.stdout
+        finally:
+            if os.path.exists(tmp_index):
+                os.unlink(tmp_index)

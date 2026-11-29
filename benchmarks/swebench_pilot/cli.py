@@ -77,6 +77,13 @@ def run_dev(args: argparse.Namespace) -> int:
     if not (repo_dir / ".git").exists():
         raise ValueError(f"--repo is not a git repository: {repo_dir}")
 
+    sandbox_mode = args.sandbox
+    if sandbox_mode == "host_sanitized" and not args.allow_unsafe_host_exec:
+        raise RuntimeError(
+            "Host command execution requires --allow-unsafe-host-exec; "
+            "use --sandbox docker for untrusted SWE-bench repositories."
+        )
+
     task = load_task_file(task_path)
 
     # Validate strategy construction (offline-safe summarizer placeholder for dry-run)
@@ -119,6 +126,8 @@ def run_dev(args: argparse.Namespace) -> int:
         strategy=strategy,
         max_steps=args.max_steps,
         max_cost_usd=args.max_cost_usd,
+        sandbox_mode=sandbox_mode,
+        docker_image=args.docker_image,
     )
 
     with disposable_git_worktree(repo_dir) as wt:
@@ -161,6 +170,7 @@ def run_dev(args: argparse.Namespace) -> int:
                 "tokens_after": s.tokens_after,
                 "reduction_pct": round(s.reduction_pct, 2),
                 "compaction_latency_ms": round(s.compaction_latency_ms, 4),
+                "token_count_latency_ms": round(s.token_count_latency_ms, 4),
                 "token_counter_source": s.token_counter_source,
                 "extra_cost_usd": round(s.extra_cost_usd, 6),
                 "failed": s.failed,
@@ -190,6 +200,13 @@ def build_parser() -> argparse.ArgumentParser:
     dev_p.add_argument("--max-cost-usd", type=float, default=1.00)
     dev_p.add_argument("--run-index", type=int, default=1)
     dev_p.add_argument("--output-dir", required=True, help="Directory for patch & telemetry output.")
+    dev_p.add_argument("--sandbox", choices=("docker", "host_sanitized"), default="docker")
+    dev_p.add_argument("--docker-image", default="python:3.12-slim")
+    dev_p.add_argument(
+        "--allow-unsafe-host-exec",
+        action="store_true",
+        help="Required to run commands on the host (sanitized env) when --sandbox host_sanitized.",
+    )
     dev_p.add_argument("--dry-run", action="store_true", help="Validate config & worktree without API calls.")
     dev_p.set_defaults(func=run_dev)
     return parser

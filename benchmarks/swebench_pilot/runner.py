@@ -12,11 +12,19 @@ from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .llm import MODEL_NAME, REASONING_EFFORT, ResponsesClient, compute_cost_usd
+from .llm import (
+    INPUT_PRICE_PER_1M,
+    MODEL_NAME,
+    OUTPUT_PRICE_PER_1M,
+    REASONING_EFFORT,
+    ResponsesClient,
+    compute_cost_usd,
+)
 from .strategies import CompactionStepMetrics, ContextStrategy
-from .tools import RepoToolset, get_tool_schemas
+from .tools import RepoToolset, SandboxMode, get_tool_schemas
 
 PROMPT_VERSION = "v1.0"
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
 SYSTEM_PROMPT = (
     "You are a Python software engineer fixing a bug in a local repository. "
     "Use the provided tools to inspect files, reproduce the bug with tests, "
@@ -77,10 +85,12 @@ class SessionResult:
     total_cache_write_tokens: int
     api_cost_usd: float
     summarization_cost_usd: float
+    budget_overrun_usd: float
     failed_compactions: int
     incomplete_trace: bool
     budget_exceeded: bool
     token_counter_source: str
+    sandbox_mode: str = "host_sanitized"
     repo_git_sha: str = "unknown"
     prompt_version: str = PROMPT_VERSION
     model: str = MODEL_NAME
@@ -95,6 +105,16 @@ class SessionResult:
     @property
     def p95_compaction_ms(self) -> float:
         latencies = [s.compaction_latency_ms for s in self.compaction_steps]
+        return _percentile(latencies, 95.0)
+
+    @property
+    def median_token_count_ms(self) -> float:
+        latencies = [s.token_count_latency_ms for s in self.compaction_steps]
+        return statistics.median(latencies) if latencies else 0.0
+
+    @property
+    def p95_token_count_ms(self) -> float:
+        latencies = [s.token_count_latency_ms for s in self.compaction_steps]
         return _percentile(latencies, 95.0)
 
     @property
@@ -126,6 +146,7 @@ class SessionResult:
             "reasoning_effort": self.reasoning_effort,
             "prompt_version": self.prompt_version,
             "repo_git_sha": self.repo_git_sha,
+            "sandbox_mode": self.sandbox_mode,
             "token_counter_source": self.token_counter_source,
             "steps": self.steps,
             "total_time_s": round(self.total_time_s, 4),
@@ -135,9 +156,12 @@ class SessionResult:
             "total_cache_write_tokens": self.total_cache_write_tokens,
             "api_cost_usd": round(self.api_cost_usd, 6),
             "summarization_cost_usd": round(self.summarization_cost_usd, 6),
+            "budget_overrun_usd": round(self.budget_overrun_usd, 6),
             "avg_reduction_pct": round(self.avg_reduction_pct, 2),
             "median_compaction_ms": round(self.median_compaction_ms, 4),
             "p95_compaction_ms": round(self.p95_compaction_ms, 4),
+            "median_token_count_ms": round(self.median_token_count_ms, 4),
+            "p95_token_count_ms": round(self.p95_token_count_ms, 4),
             "failed_compactions": self.failed_compactions,
             "incomplete_trace": self.incomplete_trace,
             "budget_exceeded": self.budget_exceeded,
@@ -164,13 +188,19 @@ class PilotRunner:
         strategy: ContextStrategy,
         max_steps: int = 20,
         max_cost_usd: Optional[float] = None,
+        default_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         command_timeout: int = 30,
+        sandbox_mode: SandboxMode = "host_sanitized",
+        docker_image: str = "python:3.12-slim",
     ) -> None:
         self.llm_client = llm_client
         self.strategy = strategy
         self.max_steps = max_steps
         self.max_cost_usd = max_cost_usd
+        self.default_max_output_tokens = default_max_output_tokens
         self.command_timeout = command_timeout
+        self.sandbox_mode: SandboxMode = sandbox_mode
+        self.docker_image = docker_image
 
     def run_task(
         self,
@@ -182,7 +212,12 @@ class PilotRunner:
         t_start = time.perf_counter()
         repo_path = Path(repo_dir).resolve()
         repo_sha = _get_repo_head_sha(repo_path)
-        toolset = RepoToolset(repo_dir=repo_path, command_timeout=self.command_timeout)
+        toolset = RepoToolset(
+            repo_dir=repo_path,
+            command_timeout=self.command_timeout,
+            sandbox_mode=self.sandbox_mode,
+            docker_image=self.docker_image,
+        )
         toolset.record_initial_requirement(problem_statement)
         tool_schemas = get_tool_schemas(include_receipt_tool=self.strategy.enable_receipt_tool)
 
@@ -217,8 +252,9 @@ class PilotRunner:
             prepared = self.strategy.prepare(state["messages"], toolset.events)
             metrics = prepared.metrics
 
-            # Preflight exact token counting via OpenAI Token Counting API when available
+            # Preflight exact token counting via OpenAI Token Counting API (timed separately)
             if callable(count_fn):
+                tc_t0 = time.perf_counter()
                 try:
                     metrics.tokens_before = int(
                         count_fn(
@@ -239,6 +275,7 @@ class PilotRunner:
                 except Exception:
                     metrics.token_counter_source = "tiktoken_estimate"
                     token_counter_source = "tiktoken_estimate"
+                metrics.token_count_latency_ms = (time.perf_counter() - tc_t0) * 1000.0
 
             compaction_steps.append(metrics)
             if metrics.failed:
@@ -265,18 +302,33 @@ class PilotRunner:
                 summarization_cost += extra_cost
                 total_cost += extra_cost
 
-            if self.max_cost_usd is not None and total_cost >= self.max_cost_usd:
-                return {
-                    "done": True,
-                    "incomplete": True,
-                    "budget_exceeded": True,
-                    "pending_tool_calls": [],
-                }
+            # Budget reservation before issuing the LLM request
+            max_out_tokens: Optional[int] = self.default_max_output_tokens
+            if self.max_cost_usd is not None:
+                remaining = self.max_cost_usd - total_cost
+                worst_input_cost = (metrics.tokens_after / 1_000_000.0) * INPUT_PRICE_PER_1M
+                if remaining <= worst_input_cost:
+                    return {
+                        "done": True,
+                        "incomplete": True,
+                        "budget_exceeded": True,
+                        "pending_tool_calls": [],
+                    }
+                affordable_out = int(((remaining - worst_input_cost) / OUTPUT_PRICE_PER_1M) * 1_000_000)
+                if affordable_out < 1:
+                    return {
+                        "done": True,
+                        "incomplete": True,
+                        "budget_exceeded": True,
+                        "pending_tool_calls": [],
+                    }
+                max_out_tokens = min(self.default_max_output_tokens, affordable_out)
 
             resp = self.llm_client.generate(
                 instructions=SYSTEM_PROMPT,
                 messages=prepared.messages,
                 tools=tool_schemas,
+                max_output_tokens=max_out_tokens,
             )
             total_in += resp.input_tokens
             total_out += resp.output_tokens
@@ -288,6 +340,10 @@ class PilotRunner:
                 resp.cached_tokens,
                 resp.cache_write_tokens,
             )
+
+            # Record assistant narrative/decision in TraceGC event history
+            if resp.text and resp.text.strip():
+                toolset.record_decision(resp.text)
 
             pending = [
                 {"call_id": tc.call_id, "name": tc.name, "arguments": tc.arguments}
@@ -302,11 +358,14 @@ class PilotRunner:
             else:
                 final_text = resp.text
 
+            budget_hit = self.max_cost_usd is not None and total_cost >= self.max_cost_usd
             return {
                 "messages": state["messages"] + [assistant_msg],
                 "step_count": state["step_count"] + 1,
-                "pending_tool_calls": pending,
-                "done": not bool(pending),
+                "pending_tool_calls": [] if budget_hit else pending,
+                "done": budget_hit or not bool(pending),
+                "incomplete": budget_hit,
+                "budget_exceeded": budget_hit,
             }
 
         def tools_node(state: AgentState) -> Dict[str, Any]:
@@ -353,6 +412,11 @@ class PilotRunner:
 
         total_time = time.perf_counter() - t_start
         patch = toolset.extract_git_diff()
+        overrun = (
+            max(0.0, total_cost - self.max_cost_usd)
+            if self.max_cost_usd is not None
+            else 0.0
+        )
 
         return SessionResult(
             instance_id=instance_id,
@@ -369,10 +433,12 @@ class PilotRunner:
             total_cache_write_tokens=total_cache_write,
             api_cost_usd=total_cost,
             summarization_cost_usd=summarization_cost,
+            budget_overrun_usd=overrun,
             failed_compactions=failed_compactions,
             incomplete_trace=bool(final_state.get("incomplete", False)),
             budget_exceeded=bool(final_state.get("budget_exceeded", False)),
             token_counter_source=token_counter_source,
+            sandbox_mode=self.sandbox_mode,
             repo_git_sha=repo_sha,
             compaction_steps=compaction_steps,
         )

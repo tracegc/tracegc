@@ -53,6 +53,7 @@ class ScriptedBugFixLLM:
         instructions: str,
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]],
+        max_output_tokens: Any = None,
     ) -> LLMResponse:
         self.turn += 1
         self.seen_tool_names.append([t["name"] for t in tools])
@@ -271,8 +272,8 @@ def test_budget_guard_stops_before_overspend(tmp_path: Path):
     _init_buggy_git_repo(repo_dir)
 
     class ExpensiveLLM(ScriptedBugFixLLM):
-        def generate(self, instructions, messages, tools):
-            resp = super().generate(instructions, messages, tools)
+        def generate(self, instructions, messages, tools, max_output_tokens=None):
+            resp = super().generate(instructions, messages, tools, max_output_tokens=max_output_tokens)
             resp.input_tokens = 100_000  # $0.20 per step
             resp.output_tokens = 10_000  # $0.10 per step -> $0.30/step
             return resp
@@ -323,3 +324,183 @@ def test_cli_run_dev_dry_run_and_disposable_worktree(tmp_path: Path):
     # Source repo must remain clean
     status = subprocess.run(["git", "status", "--porcelain"], cwd=str(repo_dir), capture_output=True, text=True)
     assert status.stdout.strip() == ""
+
+
+def test_patch_extraction_staged_untracked_deleted_committed(tmp_path: Path):
+    """Patch extraction must capture staged, untracked, deleted, and committed changes against base_sha."""
+    from benchmarks.swebench_pilot.tools import RepoToolset
+
+    repo_dir = tmp_path / "patch_repo"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo_dir / "b.py").write_text("b = 1\n", encoding="utf-8")
+    (repo_dir / "to_delete.py").write_text("gone = True\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=str(repo_dir), check=True, capture_output=True)
+
+    toolset = RepoToolset(repo_dir)
+
+    # 1. Committed change during session
+    (repo_dir / "a.py").write_text("a = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.py"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-m", "agent commit"], cwd=str(repo_dir), check=True, capture_output=True)
+
+    # 2. Staged change
+    (repo_dir / "b.py").write_text("b = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "b.py"], cwd=str(repo_dir), check=True)
+
+    # 3. Deleted file
+    (repo_dir / "to_delete.py").unlink()
+
+    # 4. Untracked new file
+    (repo_dir / "new_file.py").write_text("created = True\n", encoding="utf-8")
+
+    patch = toolset.extract_git_diff()
+    assert "a = 2" in patch
+    assert "b = 2" in patch
+    assert "to_delete.py" in patch
+    assert "new_file.py" in patch
+    assert "created = True" in patch
+
+
+def test_budget_guard_reserves_before_request_and_caps_output_tokens(tmp_path: Path):
+    """Pre-request reservation must stop before overspending and cap max_output_tokens."""
+    repo_dir = tmp_path / "repo_reserve"
+    _init_buggy_git_repo(repo_dir)
+
+    # Case 1: Input tokens alone cost more than budget -> 0 API calls made
+    class HugeInputTokenCounter(ScriptedBugFixLLM):
+        def count_input_tokens(self, instructions, messages, tools) -> int:
+            return 200_000  # $0.40 > $0.25 budget
+
+    llm1 = HugeInputTokenCounter()
+    runner1 = PilotRunner(
+        llm_client=llm1,
+        strategy=build_strategy("tracegc"),
+        max_steps=10,
+        max_cost_usd=0.25,
+    )
+    res1 = runner1.run_task("local__res-001", "Fix add()", repo_dir=repo_dir)
+    assert res1.steps == 0
+    assert res1.api_cost_usd == 0.0
+    assert res1.budget_exceeded is True
+    assert res1.incomplete_trace is True
+
+    # Case 2: Affordable budget caps max_output_tokens passed to generate()
+    seen_max_out: List[Any] = []
+
+    class CapturingLLM(ScriptedBugFixLLM):
+        def count_input_tokens(self, instructions, messages, tools) -> int:
+            return 50_000  # $0.10 input cost
+
+        def generate(self, instructions, messages, tools, max_output_tokens=None):
+            seen_max_out.append(max_output_tokens)
+            return super().generate(instructions, messages, tools, max_output_tokens=max_output_tokens)
+
+    runner2 = PilotRunner(
+        llm_client=CapturingLLM(),
+        strategy=build_strategy("tracegc"),
+        max_steps=1,
+        max_cost_usd=0.12,  # $0.02 remaining for output -> 2,000 output tokens (< 4096 default)
+    )
+    runner2.run_task("local__res-002", "Fix add()", repo_dir=repo_dir)
+    assert 1999 <= seen_max_out[0] <= 2000
+
+
+def test_tracegc_preserves_full_payload_over_2000_chars_and_decisions(tmp_path: Path):
+    """Tool outputs >2,000 chars and assistant decisions must be fully preserved and recoverable."""
+    from tracegc.compactor import compact_events
+    from tracegc.receipts import get_receipt
+    from benchmarks.swebench_pilot.tools import RepoToolset
+
+    repo_dir = tmp_path / "long_read_repo"
+    _init_buggy_git_repo(repo_dir)
+    long_body = "\n".join(f"line_{i} = '{'x' * 40}'" for i in range(80))  # > 3,500 chars
+    (repo_dir / "big.py").write_text(long_body, encoding="utf-8")
+
+    toolset = RepoToolset(repo_dir)
+    toolset.execute("read_file", {"path": "big.py", "start_line": 1, "end_line": 80})
+    toolset.record_decision("Decided to inspect big.py before editing.")
+
+    # Verify tool_result and file_read both hold >2000 chars without truncation
+    tr_event = next(e for e in toolset.events if e["type"] == "tool_result")
+    fr_event = next(e for e in toolset.events if e["type"] == "file_read")
+    dec_event = next(e for e in toolset.events if e["type"] == "decision")
+    assert len(tr_event["result"]) > 2500
+    assert "line_79" in tr_event["result"]
+    assert "line_79" in fr_event["content"]
+    assert dec_event["content"] == "Decided to inspect big.py before editing."
+
+    # Mark pruned and verify full recovery via get_receipt
+    comp = compact_events(toolset.events)
+    graph = comp["graph"]
+    graph.mark_pruned(tr_event["id"])
+    recovered = get_receipt(graph, tr_event["id"])
+    assert len(recovered["result"]) > 2500
+    assert "line_79" in recovered["result"]
+
+
+def test_summarization_includes_tool_calls_and_falls_back_safely():
+    """Summarizer transcript must include tool_calls and fall back to full history on failure."""
+    seen_transcripts: List[str] = []
+
+    def ok_summarizer(txt: str) -> str:
+        seen_transcripts.append(txt)
+        return "short summary"
+
+    messages = [
+        {"role": "user", "content": "Fix bug"},
+        {"role": "assistant", "content": "Checking", "tool_calls": [{"call_id": "c1", "name": "read_file", "arguments": {"path": "a.py"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "file body"},
+        {"role": "assistant", "content": "Editing"},
+    ]
+
+    strat_ok = build_strategy("llm_summarization", summarizer_fn=ok_summarizer, trigger_messages=2, keep_recent=1)
+    prep_ok = strat_ok.prepare(messages, [])
+    assert prep_ok.metrics.failed is False
+    assert "read_file" in seen_transcripts[0]
+    assert "a.py" in seen_transcripts[0]
+
+    def failing_summarizer(txt: str) -> str:
+        raise RuntimeError("API timeout")
+
+    strat_fail = build_strategy("llm_summarization", summarizer_fn=failing_summarizer, trigger_messages=2, keep_recent=1)
+    prep_fail = strat_fail.prepare(messages, [])
+    assert prep_fail.metrics.failed is True
+    assert "API timeout" in (prep_fail.metrics.error or "")
+    # Full original messages preserved on failure
+    assert prep_fail.messages == messages
+
+
+def test_host_sanitized_strips_api_keys_and_cli_requires_opt_in(tmp_path: Path, monkeypatch):
+    """Host command runner must strip API keys, and CLI must block host exec without explicit flag."""
+    import pytest
+    from benchmarks.swebench_pilot.cli import main as cli_main
+    from benchmarks.swebench_pilot.tools import RepoToolset
+
+    repo_dir = tmp_path / "env_repo"
+    _init_buggy_git_repo(repo_dir)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak")
+
+    toolset = RepoToolset(repo_dir, sandbox_mode="host_sanitized")
+    out = toolset.execute(
+        "run_command",
+        {"command": f'"{sys.executable}" -c "import os; print(\'LEAK\' if \'OPENAI_API_KEY\' in os.environ else \'CLEAN\')"'},
+    )
+    assert "CLEAN" in out
+    assert "LEAK" not in out
+
+    task_file = tmp_path / "task.json"
+    task_file.write_text(json.dumps({"instance_id": "t1", "problem_statement": "Fix"}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="allow-unsafe-host-exec"):
+        cli_main([
+            "run-dev",
+            "--repo", str(repo_dir),
+            "--task", str(task_file),
+            "--strategy", "tracegc",
+            "--output-dir", str(tmp_path / "out"),
+            "--sandbox", "host_sanitized",
+        ])

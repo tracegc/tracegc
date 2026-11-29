@@ -72,6 +72,7 @@ class ResponsesClient(Protocol):
         instructions: str,
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]],
+        max_output_tokens: Optional[int] = None,
     ) -> LLMResponse:
         ...
 
@@ -162,14 +163,18 @@ class OpenAIResponsesClient:
         instructions: str,
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]],
+        max_output_tokens: Optional[int] = None,
     ) -> LLMResponse:
-        resp = self.client.responses.create(
-            model=self.model,
-            instructions=instructions,
-            input=_messages_to_responses_input(messages),
-            tools=tools,
-            reasoning={"effort": self.reasoning_effort},
-        )
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "instructions": instructions,
+            "input": _messages_to_responses_input(messages),
+            "tools": tools,
+            "reasoning": {"effort": self.reasoning_effort},
+        }
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+        resp = self.client.responses.create(**kwargs)
         tool_calls: List[ToolCallRequest] = []
         for item in getattr(resp, "output", []) or []:
             if getattr(item, "type", None) == "function_call":

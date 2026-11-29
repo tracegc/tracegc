@@ -58,6 +58,7 @@ class CompactionStepMetrics:
     tokens_before: int
     tokens_after: int
     compaction_latency_ms: float
+    token_count_latency_ms: float = 0.0
     token_counter_source: str = "tiktoken_estimate"
     failed: bool = False
     error: Optional[str] = None
@@ -243,9 +244,23 @@ class LLMSummarizationStrategy:
                 ),
             )
 
-        transcript = "\n".join(
-            f"[{m.get('role', 'unknown')}]: {m.get('content', '')}" for m in older
-        )
+        transcript_lines: List[str] = []
+        for m in older:
+            role = m.get("role", "unknown")
+            parts = [f"[{role}]"]
+            if m.get("tool_call_id"):
+                parts.append(f"(call_id={m['tool_call_id']})")
+            if m.get("content"):
+                parts.append(str(m["content"]))
+            if m.get("tool_calls"):
+                calls_str = "; ".join(
+                    f"{tc.get('name')}({tc.get('arguments')}) [id={tc.get('call_id')}]"
+                    for tc in m["tool_calls"]
+                )
+                parts.append(f"tool_calls=[{calls_str}]")
+            transcript_lines.append(" ".join(parts))
+        transcript = "\n".join(transcript_lines)
+
         extra_in = 0
         extra_out = 0
         extra_cached = 0
@@ -262,18 +277,18 @@ class LLMSummarizationStrategy:
                 extra_cached = int(getattr(res, "cached_tokens", 0) or 0)
                 extra_cache_write = int(getattr(res, "cache_write_tokens", 0) or 0)
                 extra_cost = float(getattr(res, "cost_usd", 0.0) or 0.0)
+            compacted = (
+                head
+                + [{"role": "user", "content": f"Summary of earlier execution:\n{summary_text}"}]
+                + recent
+            )
             failed = False
             err = None
         except Exception as exc:
-            summary_text = "[Summarization failed; older turns omitted]"
+            # Fail safe: preserve full original history rather than silently dropping older turns
+            compacted = list(messages)
             failed = True
             err = str(exc)
-
-        compacted = (
-            head
-            + [{"role": "user", "content": f"Summary of earlier execution:\n{summary_text}"}]
-            + recent
-        )
         tokens_after = count_messages_tokens(compacted)
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
