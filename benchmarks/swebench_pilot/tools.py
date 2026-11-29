@@ -112,6 +112,18 @@ def get_tool_schemas(include_receipt_tool: bool = False) -> List[Dict[str, Any]]
     return schemas
 
 
+def _default_docker_user(repo_dir: Path, os_name: Optional[str] = None) -> str:
+    """Resolve non-root UID:GID for Docker bind-mount ownership on POSIX."""
+    if (os_name or os.name) == "posix":
+        st = repo_dir.stat()
+        if st.st_uid == 0:
+            raise RuntimeError(
+                "Docker workspace is root-owned. Use a non-root disposable workspace owner."
+            )
+        return f"{st.st_uid}:{st.st_gid}"
+    return "65534:65534"
+
+
 class RepoToolset:
     """Executes repository tools inside *repo_dir* and records structured TraceGC events."""
 
@@ -121,9 +133,11 @@ class RepoToolset:
         command_timeout: int = 30,
         sandbox_mode: SandboxMode = "host_sanitized",
         docker_image: str = "tracegc-pilot-dev:latest",
-        docker_user: Optional[str] = "65534:65534",
+        docker_user: Optional[str] = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
+        if docker_user is None:
+            docker_user = _default_docker_user(self.repo_dir)
         self.command_timeout = command_timeout
         self.sandbox_mode: SandboxMode = sandbox_mode
         self.docker_image = docker_image

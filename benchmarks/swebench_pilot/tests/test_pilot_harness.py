@@ -630,6 +630,22 @@ def test_persistent_docker_container_and_preflight(tmp_path: Path, monkeypatch):
     assert "rm" in actions
 
 
+def test_docker_user_posix_uid_gid_mapping(tmp_path: Path, monkeypatch):
+    """Verify POSIX workspaces map docker_user to repo owner UID:GID and reject root-owned dirs."""
+    import pytest
+    from benchmarks.swebench_pilot.tools import _default_docker_user
+
+    repo_dir = tmp_path / "uid_repo"
+    _init_buggy_git_repo(repo_dir)
+
+    monkeypatch.setattr(Path, "stat", lambda self: SimpleNamespace(st_uid=1001, st_gid=1001))
+    assert _default_docker_user(repo_dir, os_name="posix") == "1001:1001"
+
+    monkeypatch.setattr(Path, "stat", lambda self: SimpleNamespace(st_uid=0, st_gid=0))
+    with pytest.raises(RuntimeError, match="root-owned"):
+        _default_docker_user(repo_dir, os_name="posix")
+
+
 def test_summarization_token_count_latency_separated():
     """Summarization token-counter latency must be recorded separately from local compaction_latency_ms."""
     import time
