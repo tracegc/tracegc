@@ -62,6 +62,7 @@ class CompactionStepMetrics:
     compaction_latency_ms: float
     token_count_latency_ms: float = 0.0
     summarization_latency_ms: float = 0.0
+    summarization_token_count_latency_ms: float = 0.0
     token_counter_source: str = "tiktoken_estimate"
     failed: bool = False
     budget_refused: bool = False
@@ -283,16 +284,20 @@ class LLMSummarizationStrategy:
         extra_cache_write = 0
         extra_cost = 0.0
         sum_latency_ms = 0.0
+        sum_tc_latency_ms = 0.0
         budget_refused = False
 
         # Pre-flight budget check BEFORE issuing summarization API call
         sum_max_out: Optional[int] = default_max_output_tokens
         if budget_remaining_usd is not None:
             if callable(summarizer_token_counter):
+                tc_t0 = time.perf_counter()
                 try:
                     sum_in_tokens = int(summarizer_token_counter(transcript))
+                    sum_tc_latency_ms = (time.perf_counter() - tc_t0) * 1000.0
                 except Exception:
-                    local_dt = (time.perf_counter() - t0) * 1000.0
+                    sum_tc_latency_ms = (time.perf_counter() - tc_t0) * 1000.0
+                    local_dt = max(0.0, ((time.perf_counter() - t0) * 1000.0) - sum_tc_latency_ms)
                     return PreparedContext(
                         messages=list(messages),
                         metrics=CompactionStepMetrics(
@@ -300,6 +305,7 @@ class LLMSummarizationStrategy:
                             tokens_before=tokens_before,
                             tokens_after=tokens_before,
                             compaction_latency_ms=local_dt,
+                            summarization_token_count_latency_ms=sum_tc_latency_ms,
                             failed=True,
                             budget_refused=True,
                             error="Summarization refused: token counter failed under strict budget",
@@ -313,7 +319,7 @@ class LLMSummarizationStrategy:
             worst_in_rate, worst_out_rate = worst_case_rates(sum_in_tokens)
             worst_in_cost = (sum_in_tokens / 1_000_000.0) * worst_in_rate
             if budget_remaining_usd <= worst_in_cost:
-                local_dt = (time.perf_counter() - t0) * 1000.0
+                local_dt = max(0.0, ((time.perf_counter() - t0) * 1000.0) - sum_tc_latency_ms)
                 return PreparedContext(
                     messages=list(messages),
                     metrics=CompactionStepMetrics(
@@ -321,6 +327,7 @@ class LLMSummarizationStrategy:
                         tokens_before=tokens_before,
                         tokens_after=tokens_before,
                         compaction_latency_ms=local_dt,
+                        summarization_token_count_latency_ms=sum_tc_latency_ms,
                         failed=True,
                         budget_refused=True,
                         error="Budget insufficient for summarization input",
@@ -328,7 +335,7 @@ class LLMSummarizationStrategy:
                 )
             affordable_out = int(((budget_remaining_usd - worst_in_cost) / worst_out_rate) * 1_000_000)
             if affordable_out < 1:
-                local_dt = (time.perf_counter() - t0) * 1000.0
+                local_dt = max(0.0, ((time.perf_counter() - t0) * 1000.0) - sum_tc_latency_ms)
                 return PreparedContext(
                     messages=list(messages),
                     metrics=CompactionStepMetrics(
@@ -336,6 +343,7 @@ class LLMSummarizationStrategy:
                         tokens_before=tokens_before,
                         tokens_after=tokens_before,
                         compaction_latency_ms=local_dt,
+                        summarization_token_count_latency_ms=sum_tc_latency_ms,
                         failed=True,
                         budget_refused=True,
                         error="Budget insufficient for summarization output",
@@ -377,9 +385,8 @@ class LLMSummarizationStrategy:
             err = str(exc)
 
         tokens_after = count_messages_tokens(compacted)
-        local_dt_ms = local_before_api_ms + max(
-            0.0, ((time.perf_counter() - t0) * 1000.0) - local_before_api_ms - sum_latency_ms
-        )
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        local_dt_ms = max(0.0, total_ms - sum_latency_ms - sum_tc_latency_ms)
 
         return PreparedContext(
             messages=compacted,
@@ -389,6 +396,7 @@ class LLMSummarizationStrategy:
                 tokens_after=tokens_after,
                 compaction_latency_ms=local_dt_ms,
                 summarization_latency_ms=sum_latency_ms,
+                summarization_token_count_latency_ms=sum_tc_latency_ms,
                 failed=failed,
                 budget_refused=budget_refused,
                 error=err,

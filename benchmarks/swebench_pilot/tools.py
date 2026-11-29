@@ -120,12 +120,14 @@ class RepoToolset:
         repo_dir: str | Path,
         command_timeout: int = 30,
         sandbox_mode: SandboxMode = "host_sanitized",
-        docker_image: str = "python:3.12-slim",
+        docker_image: str = "tracegc-pilot-dev:latest",
+        docker_user: Optional[str] = "65534:65534",
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.command_timeout = command_timeout
         self.sandbox_mode: SandboxMode = sandbox_mode
         self.docker_image = docker_image
+        self.docker_user = docker_user
         self.events: List[Dict[str, Any]] = []
         self.active_graph: Any = None
         self._seq = 0
@@ -137,25 +139,32 @@ class RepoToolset:
         """Start a persistent per-task Docker container when sandbox_mode == 'docker'."""
         if self.sandbox_mode != "docker" or self._container_id is not None:
             return
+        cmd = [
+            "docker",
+            "run",
+            "-d",
+            "--network",
+            "none",
+            "--memory",
+            "2g",
+            "--cpus",
+            "2",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ]
+        if self.docker_user:
+            cmd.extend(["--user", self.docker_user])
+        cmd.extend([
+            "-v",
+            f"{self.repo_dir}:/workspace",
+            "-w",
+            "/workspace",
+            self.docker_image,
+            "sleep",
+            "infinity",
+        ])
         proc = subprocess.run(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--network",
-                "none",
-                "--memory",
-                "2g",
-                "--cpus",
-                "2",
-                "-v",
-                f"{self.repo_dir}:/workspace",
-                "-w",
-                "/workspace",
-                self.docker_image,
-                "sleep",
-                "infinity",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=30,

@@ -43,19 +43,30 @@ def disposable_repo_clone(repo_dir: Path) -> Iterator[Path]:
 
 
 def verify_docker_preflight(docker_image: str) -> None:
-    """Verify Docker daemon is reachable and the target image can run a container."""
+    """Verify Docker daemon is reachable and target image has python, git, and pytest."""
     info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=15)
     if info.returncode != 0:
         raise RuntimeError(f"Docker daemon preflight failed: {info.stderr.strip()}")
     probe = subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", docker_image, "python", "--version"],
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            docker_image,
+            "sh",
+            "-c",
+            "python --version && git --version && python -m pytest --version",
+        ],
         capture_output=True,
         text=True,
         timeout=30,
     )
     if probe.returncode != 0:
         raise RuntimeError(
-            f"Docker container preflight failed for image {docker_image!r}: {probe.stderr.strip()}"
+            f"Docker container preflight failed for image {docker_image!r} "
+            f"(requires python, git, and pytest): {probe.stderr.strip()}"
         )
 
 
@@ -172,6 +183,9 @@ def run_dev(args: argparse.Namespace) -> int:
                 "compaction_latency_ms": round(s.compaction_latency_ms, 4),
                 "token_count_latency_ms": round(s.token_count_latency_ms, 4),
                 "summarization_latency_ms": round(s.summarization_latency_ms, 4),
+                "summarization_token_count_latency_ms": round(
+                    s.summarization_token_count_latency_ms, 4
+                ),
                 "token_counter_source": s.token_counter_source,
                 "extra_cost_usd": round(s.extra_cost_usd, 6),
                 "failed": s.failed,
@@ -202,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
     dev_p.add_argument("--run-index", type=int, default=1)
     dev_p.add_argument("--output-dir", required=True, help="Directory for patch & telemetry output.")
     dev_p.add_argument("--sandbox", choices=("docker", "host_sanitized"), default="docker")
-    dev_p.add_argument("--docker-image", default="python:3.12-slim")
+    dev_p.add_argument("--docker-image", default="tracegc-pilot-dev:latest")
     dev_p.add_argument(
         "--allow-unsafe-host-exec",
         action="store_true",

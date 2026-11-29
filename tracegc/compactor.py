@@ -167,10 +167,16 @@ def compact_events(
     live_node_ids = [nid for nid in ordered_node_ids if nid not in graph.pruned]
 
     # -------------------------------------------------------------------
-    # Render the original (pre‑pruning) prompt for token baseline
+    # Render the original (pre-pruning) prompt for token baseline (cache by id)
     # -------------------------------------------------------------------
-    original_strings = [_render_event(ev) for ev in events]
-    original_text = "\n".join(filter(None, original_strings))
+    rendered_cache: Dict[str, str] = {}
+    original_strings: List[str] = []
+    for ev in events:
+        r = _render_event(ev)
+        rendered_cache[ev["id"]] = r
+        if r:
+            original_strings.append(r)
+    original_text = "\n".join(original_strings)
     tokens_before = len(original_text) // 4
 
     # Identify pruned nodes that are part of a collapsed cycle
@@ -179,11 +185,7 @@ def compact_events(
         if node.get("type") == "receipt" and "cluster_members" in node:
             clustered_nodes.update(node["cluster_members"])
 
-    # Pre-index outgoing edges by source for O(N + E) linear lookup
-    from collections import defaultdict
-    edges_by_src = defaultdict(list)
-    for src, dst, typ in graph.edges:
-        edges_by_src[src].append((dst, typ))
+    edges_by_src = graph._forward
 
     # -------------------------------------------------------------------
     # Render the compacted prompt, inserting receipt stubs inline when a live
@@ -193,12 +195,13 @@ def compact_events(
     rendered_parts: List[str] = []
     seen_receipts: Set[str] = set()
     for nid in live_node_ids:
-        node = graph.nodes[nid]
-        rendered = _render_event(node)
+        rendered = rendered_cache.get(nid)
+        if rendered is None:
+            rendered = _render_event(graph.nodes[nid])
         if rendered:
             rendered_parts.append(rendered)
         # Check outgoing edges for references to pruned nodes
-        for dst, typ in edges_by_src.get(nid, []):
+        for dst, typ in edges_by_src.get(nid, ()):
             if dst in graph.pruned and dst not in seen_receipts:
                 if dst in clustered_nodes:
                     continue

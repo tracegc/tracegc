@@ -31,6 +31,11 @@ def collapse_cycles(graph: StateGraph) -> List[str]:
     Output is identical to the former recursive implementation: same SCC groupings,
     same cluster ID derivation via SHA-256 of sorted member IDs.
     """
+    seq_children: Dict[str, List[str]] = {
+        nid: [dst for dst, typ in graph._forward.get(nid, ()) if typ == "sequence"]
+        for nid in graph.nodes
+    }
+
     idx: int = 0
     indices: Dict[str, int] = {}
     lowlink: Dict[str, int] = {}
@@ -51,35 +56,30 @@ def collapse_cycles(graph: StateGraph) -> List[str]:
 
         # Each DFS frame: (node_id, children_iterator)
         # Using iter() + next() preserves iterator state across loop iterations.
-        dfs_stack: List[tuple] = [
-            (start, iter(graph.get_children(start, edge_types=["sequence"])))
-        ]
+        dfs_stack: List[list] = [[start, seq_children.get(start, ()), 0]]
 
         while dfs_stack:
-            v, children = dfs_stack[-1]
-            try:
-                w = next(children)
+            frame = dfs_stack[-1]
+            v, children, pos = frame[0], frame[1], frame[2]
+            if pos < len(children):
+                w = children[pos]
+                frame[2] = pos + 1
                 if w not in indices:
-                    # Tree edge — initialise w and push a new frame
                     indices[w] = idx
                     lowlink[w] = idx
                     idx += 1
                     tarjan_stack.append(w)
                     on_stack.add(w)
-                    dfs_stack.append(
-                        (w, iter(graph.get_children(w, edge_types=["sequence"])))
-                    )
+                    dfs_stack.append([w, seq_children.get(w, ()), 0])
                 elif w in on_stack:
-                    # Back edge — update lowlink of current node
-                    lowlink[v] = min(lowlink[v], indices[w])
-            except StopIteration:
-                # All neighbours of v processed — pop this frame
+                    if indices[w] < lowlink[v]:
+                        lowlink[v] = indices[w]
+            else:
                 dfs_stack.pop()
-                # Propagate lowlink to the parent frame
                 if dfs_stack:
                     parent = dfs_stack[-1][0]
-                    lowlink[parent] = min(lowlink[parent], lowlink[v])
-                # Check whether v is the root of a completed SCC
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
                 if lowlink[v] == indices[v]:
                     component: Set[str] = set()
                     while True:
@@ -90,9 +90,12 @@ def collapse_cycles(graph: StateGraph) -> List[str]:
                             break
                     if len(component) > 1 or (
                         len(component) == 1
-                        and v in graph.get_children(v, edge_types=["sequence"])
+                        and v in seq_children.get(v, ())
                     ):
                         sccs.append(component)
+
+    if not sccs:
+        return []
 
     receipt_ids: List[str] = []
     for component in sccs:

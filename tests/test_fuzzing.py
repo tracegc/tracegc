@@ -68,6 +68,7 @@ def test_huge_trace_performance_and_linearity():
     trace_small = make_chain(1000)
     trace_large = make_chain(10000)
 
+    import gc
     import statistics
 
     # Warmup both sizes so JIT/module caches/GC pools are settled
@@ -77,10 +78,12 @@ def test_huge_trace_performance_and_linearity():
     small_times = []
     large_times = []
     for _ in range(5):
+        gc.collect()
         t0 = time.perf_counter()
         compact_events(trace_small)
         small_times.append(time.perf_counter() - t0)
 
+        gc.collect()
         t0 = time.perf_counter()
         compact_events(trace_large)
         large_times.append(time.perf_counter() - t0)

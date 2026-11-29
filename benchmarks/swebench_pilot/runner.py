@@ -129,6 +129,24 @@ class SessionResult:
         return _percentile(latencies, 95.0)
 
     @property
+    def median_summarization_token_count_ms(self) -> float:
+        latencies = [
+            s.summarization_token_count_latency_ms
+            for s in self.compaction_steps
+            if s.summarization_token_count_latency_ms > 0
+        ]
+        return statistics.median(latencies) if latencies else 0.0
+
+    @property
+    def p95_summarization_token_count_ms(self) -> float:
+        latencies = [
+            s.summarization_token_count_latency_ms
+            for s in self.compaction_steps
+            if s.summarization_token_count_latency_ms > 0
+        ]
+        return _percentile(latencies, 95.0)
+
+    @property
     def avg_reduction_pct(self) -> float:
         if not self.compaction_steps:
             return 0.0
@@ -155,6 +173,7 @@ class SessionResult:
             "run_index": self.run_index,
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
+            "cache_retention_policy": "30m_default",
             "prompt_version": self.prompt_version,
             "repo_git_sha": self.repo_git_sha,
             "sandbox_mode": self.sandbox_mode,
@@ -175,6 +194,8 @@ class SessionResult:
             "p95_token_count_ms": round(self.p95_token_count_ms, 4),
             "median_summarization_ms": round(self.median_summarization_ms, 4),
             "p95_summarization_ms": round(self.p95_summarization_ms, 4),
+            "median_summarization_token_count_ms": round(self.median_summarization_token_count_ms, 4),
+            "p95_summarization_token_count_ms": round(self.p95_summarization_token_count_ms, 4),
             "failed_compactions": self.failed_compactions,
             "incomplete_trace": self.incomplete_trace,
             "budget_exceeded": self.budget_exceeded,

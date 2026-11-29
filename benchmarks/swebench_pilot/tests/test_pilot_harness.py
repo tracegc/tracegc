@@ -628,3 +628,74 @@ def test_persistent_docker_container_and_preflight(tmp_path: Path, monkeypatch):
     assert actions.count("run") == 2  # 1 preflight + 1 persistent -d container
     assert actions.count("exec") == 2  # 1 run_command + 1 run_verification
     assert "rm" in actions
+
+
+def test_summarization_token_count_latency_separated():
+    """Summarization token-counter latency must be recorded separately from local compaction_latency_ms."""
+    import time
+
+    def slow_sum_counter(txt: str) -> int:
+        time.sleep(0.05)
+        return 100
+
+    strat = build_strategy(
+        "llm_summarization",
+        summarizer_fn=lambda txt, max_output_tokens=None: "summary",
+        trigger_messages=1,
+        keep_recent=1,
+    )
+    prep = strat.prepare(
+        messages=[
+            {"role": "user", "content": "Fix bug"},
+            {"role": "assistant", "content": "Step 1"},
+            {"role": "assistant", "content": "Step 2"},
+        ],
+        events=[],
+        budget_remaining_usd=1.0,
+        summarizer_token_counter=slow_sum_counter,
+    )
+    assert prep.metrics.summarization_token_count_latency_ms >= 40.0
+    assert prep.metrics.compaction_latency_ms < 25.0
+
+
+def test_real_docker_sandbox_end_to_end(tmp_path: Path):
+    """Real end-to-end Docker smoke test (skipped automatically if Docker daemon is not running)."""
+    import pytest
+    from benchmarks.swebench_pilot.cli import verify_docker_preflight
+    from benchmarks.swebench_pilot.tools import RepoToolset
+
+    info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
+    if info.returncode != 0:
+        pytest.skip("Docker daemon not running; skipping real Docker smoke test")
+
+    # Ensure tracegc-pilot-dev:latest is built if not present
+    img_check = subprocess.run(
+        ["docker", "image", "inspect", "tracegc-pilot-dev:latest"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if img_check.returncode != 0:
+        dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile.dev"
+        subprocess.run(
+            ["docker", "build", "-t", "tracegc-pilot-dev:latest", "-f", str(dockerfile), str(dockerfile.parent)],
+            check=True,
+            timeout=180,
+        )
+
+    verify_docker_preflight("tracegc-pilot-dev:latest")
+    repo_dir = tmp_path / "real_docker_repo"
+    _init_buggy_git_repo(repo_dir)
+
+    toolset = RepoToolset(repo_dir, sandbox_mode="docker", docker_image="tracegc-pilot-dev:latest")
+    try:
+        toolset.start_sandbox()
+        # Verify failing test inside container, edit file, verify passing test + git diff
+        out_fail = toolset.execute("run_command", {"command": "python -m pytest test_calc.py"})
+        assert "exit_code=1" in out_fail
+        toolset.execute("edit_file", {"path": "calc.py", "old_text": "return a - b  # bug", "new_text": "return a + b"})
+        assert toolset.run_verification("python -m pytest test_calc.py") is True
+        patch = toolset.extract_git_diff()
+        assert "+    return a + b" in patch
+    finally:
+        toolset.close()
