@@ -1,0 +1,5 @@
+{
+  "instance_id": "dev__ledger-001",
+  "problem_statement": "Several tests in the ledger package are failing due to discount stacking, coupon normalization, clamping, and post-discount tax calculation bugs. Inspect the codebase and test suite, fix the defects across the relevant modules, and verify that all pytest tests pass.",
+  "test_command": "python -m pytest -q"
+}

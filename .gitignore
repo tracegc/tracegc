@@ -38,6 +38,9 @@ scratch/
 # IDEs and editors
 .vscode/
 .idea/
+
+# Pilot run outputs and disposable dev repos
+runs/
 *.swp
 *.swo
 
