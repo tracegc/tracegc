@@ -14,7 +14,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
-from .llm import MODEL_NAME, REASONING_EFFORT, OpenAIResponsesClient
+from .llm import (
+    MODEL_NAME,
+    OLLAMA_BASE_URL,
+    OLLAMA_MODEL_NAME,
+    REASONING_EFFORT,
+    OllamaResponsesClient,
+    OpenAIResponsesClient,
+)
 from .runner import PROMPT_VERSION, PilotRunner, write_prediction_jsonl
 from .strategies import STRATEGIES, build_strategy
 from .tools import get_tool_schemas
@@ -106,6 +113,11 @@ def run_dev(args: argparse.Namespace) -> int:
 
     task = load_task_file(task_path)
 
+    provider = args.provider
+    model = args.model or (OLLAMA_MODEL_NAME if provider == "ollama" else MODEL_NAME)
+    base_url = args.base_url or (OLLAMA_BASE_URL if provider == "ollama" else None)
+    reasoning_effort = None if provider == "ollama" else REASONING_EFFORT
+
     # Validate strategy construction (offline-safe summarizer placeholder for dry-run)
     if args.dry_run:
         if sandbox_mode == "docker":
@@ -121,13 +133,16 @@ def run_dev(args: argparse.Namespace) -> int:
                 "instance_id": task["instance_id"],
                 "strategy": strategy.name,
                 "is_ablation": strategy.is_ablation,
+                "provider": provider,
+                "model": model,
+                "base_url": base_url,
+                "reasoning_effort": reasoning_effort,
                 "sandbox_mode": sandbox_mode,
                 "docker_verified": sandbox_mode == "docker",
-                "model": MODEL_NAME,
-                "reasoning_effort": REASONING_EFFORT,
                 "prompt_version": PROMPT_VERSION,
                 "max_steps": args.max_steps,
-                "max_cost_usd": args.max_cost_usd,
+                "max_cost_usd": None if provider == "ollama" else args.max_cost_usd,
+                "budget_guard_active": provider != "ollama",
                 "worktree_verified": wt.exists(),
                 "tool_names": [t["name"] for t in tools],
             }
@@ -137,10 +152,16 @@ def run_dev(args: argparse.Namespace) -> int:
             print(json.dumps(summary, indent=2))
         return 0
 
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY environment variable is required for live runs.")
+    if provider == "openai":
+        if not os.environ.get("OPENAI_API_KEY"):
+            raise RuntimeError("OPENAI_API_KEY environment variable is required for openai provider.")
+        client = OpenAIResponsesClient(model=model)
+    else:
+        client = OllamaResponsesClient(
+            model=model,
+            base_url=base_url or OLLAMA_BASE_URL,
+        )
 
-    client = OpenAIResponsesClient()
     strategy = build_strategy(
         args.strategy,
         summarizer_fn=client.summarize if args.strategy == "llm_summarization" else None,
@@ -149,7 +170,7 @@ def run_dev(args: argparse.Namespace) -> int:
         llm_client=client,
         strategy=strategy,
         max_steps=args.max_steps,
-        max_cost_usd=args.max_cost_usd,
+        max_cost_usd=None if provider == "ollama" else args.max_cost_usd,
         sandbox_mode=sandbox_mode,
         docker_image=args.docker_image,
     )
@@ -161,6 +182,7 @@ def run_dev(args: argparse.Namespace) -> int:
             repo_dir=wt,
             run_index=args.run_index,
             verification_command=task.get("test_command"),
+            trace_output_path=output_dir / "trace.json",
         )
 
     # Persist artifacts outside the disposable clone
@@ -211,6 +233,9 @@ def build_parser() -> argparse.ArgumentParser:
     dev_p.add_argument("--repo", required=True, help="Path to local git repository.")
     dev_p.add_argument("--task", required=True, help="Path to task JSON file.")
     dev_p.add_argument("--strategy", required=True, choices=CLI_STRATEGIES)
+    dev_p.add_argument("--provider", choices=("openai", "ollama"), default="openai")
+    dev_p.add_argument("--model", default=None, help="Model name (defaults: gpt-6.2-sol or qwen3.5:4b).")
+    dev_p.add_argument("--base-url", default=None, help="API base URL (ollama default: http://localhost:11434/v1).")
     dev_p.add_argument("--max-steps", type=int, default=10)
     dev_p.add_argument("--max-cost-usd", type=float, default=1.00)
     dev_p.add_argument("--run-index", type=int, default=1)

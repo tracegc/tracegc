@@ -21,6 +21,10 @@ MODEL_NAME = "gpt-6.2-sol"
 REASONING_EFFORT = "medium"
 LONG_CONTEXT_THRESHOLD = 272_000
 
+OLLAMA_MODEL_NAME = "qwen3.5:4b"
+OLLAMA_BASE_URL = "http://localhost:11434/v1"
+OLLAMA_API_KEY = "ollama"
+
 INPUT_PRICE_PER_1M = 2.0
 CACHED_INPUT_PRICE_PER_1M = 0.10
 CACHE_WRITE_PRICE_PER_1M = 2.50
@@ -80,6 +84,9 @@ class LLMResponse:
     output_tokens: int = 0
     cached_tokens: int = 0
     cache_write_tokens: int = 0
+    status: str = "completed"
+    incomplete_details: Optional[Any] = None
+    parse_error: Optional[str] = None
     raw_output: List[Any] = field(default_factory=list)
 
 
@@ -150,12 +157,80 @@ def _extract_usage(usage: Any) -> tuple[int, int, int, int]:
     return in_tok, out_tok, cached_tok, cache_write_tok
 
 
+def _build_llm_response(resp: Any) -> LLMResponse:
+    """Parse a Responses API response safely without executing incomplete or malformed tool calls."""
+    raw_output = list(getattr(resp, "output", []) or [])
+    status = getattr(resp, "status", "completed") or "completed"
+    incomplete_details = getattr(resp, "incomplete_details", None)
+    in_tok, out_tok, cached_tok, cache_write_tok = _extract_usage(getattr(resp, "usage", None))
+    text = getattr(resp, "output_text", "") or ""
+
+    # If the response is incomplete/truncated, never parse or expose partial function calls.
+    if status != "completed" or incomplete_details is not None:
+        return LLMResponse(
+            text=text,
+            tool_calls=[],
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_tokens=cached_tok,
+            cache_write_tokens=cache_write_tok,
+            status=status,
+            incomplete_details=incomplete_details,
+            raw_output=raw_output,
+        )
+
+    tool_calls: List[ToolCallRequest] = []
+    for item in raw_output:
+        if getattr(item, "type", None) == "function_call":
+            name = getattr(item, "name", "")
+            raw_args = getattr(item, "arguments", "{}") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                if not isinstance(args, dict):
+                    raise ValueError("function_call arguments must decode to a JSON object")
+            except Exception as exc:
+                return LLMResponse(
+                    text=text,
+                    tool_calls=[],
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cached_tokens=cached_tok,
+                    cache_write_tokens=cache_write_tok,
+                    status=status,
+                    incomplete_details=incomplete_details,
+                    parse_error=f"Malformed function_call arguments for {name!r}: {exc}",
+                    raw_output=raw_output,
+                )
+            tool_calls.append(
+                ToolCallRequest(
+                    call_id=item.call_id,
+                    name=name,
+                    arguments=args,
+                )
+            )
+
+    return LLMResponse(
+        text=text,
+        tool_calls=tool_calls,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_tokens=cached_tok,
+        cache_write_tokens=cache_write_tok,
+        status=status,
+        incomplete_details=incomplete_details,
+        raw_output=raw_output,
+    )
+
+
 class OpenAIResponsesClient:
     """Live OpenAI Responses API wrapper for gpt-6.2-sol with reasoning='medium'.
 
     Note: GPT-6.2 does not support temperature or top_p in Responses API requests;
     neither parameter is sent.
     """
+
+    provider = "openai"
+    is_local = False
 
     def __init__(
         self,
@@ -212,30 +287,7 @@ class OpenAIResponsesClient:
         if max_output_tokens is not None:
             kwargs["max_output_tokens"] = max_output_tokens
         resp = self.client.responses.create(**kwargs)
-        tool_calls: List[ToolCallRequest] = []
-        for item in getattr(resp, "output", []) or []:
-            if getattr(item, "type", None) == "function_call":
-                raw_args = getattr(item, "arguments", "{}") or "{}"
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                tool_calls.append(
-                    ToolCallRequest(
-                        call_id=item.call_id,
-                        name=item.name,
-                        arguments=args,
-                    )
-                )
-
-        in_tok, out_tok, cached_tok, cache_write_tok = _extract_usage(getattr(resp, "usage", None))
-
-        return LLMResponse(
-            text=getattr(resp, "output_text", "") or "",
-            tool_calls=tool_calls,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cached_tokens=cached_tok,
-            cache_write_tokens=cache_write_tok,
-            raw_output=list(getattr(resp, "output", []) or []),
-        )
+        return _build_llm_response(resp)
 
     def summarize(
         self,
@@ -260,4 +312,88 @@ class OpenAIResponsesClient:
             cached_tokens=cached_tok,
             cache_write_tokens=cache_write_tok,
             cost_usd=compute_cost_usd(in_tok, out_tok, cached_tok, cache_write_tok),
+        )
+
+
+class OllamaResponsesClient:
+    """Local Ollama Responses API wrapper using the OpenAI Python SDK.
+
+    Uses base_url='http://localhost:11434/v1' and placeholder api_key='ollama'.
+    Does not implement OpenAI's responses.input_tokens.count endpoint so the
+    runner automatically uses local tiktoken estimation and reports $0 API cost.
+    """
+
+    provider = "ollama"
+    is_local = True
+
+    def __init__(
+        self,
+        model: str = OLLAMA_MODEL_NAME,
+        base_url: str = OLLAMA_BASE_URL,
+        api_key: str = OLLAMA_API_KEY,
+        reasoning_effort: Optional[str] = None,
+        timeout: float = 180.0,
+    ) -> None:
+        from openai import OpenAI
+
+        self.model = model
+        self.base_url = base_url
+        self.reasoning_effort = reasoning_effort
+        self.client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
+
+    def generate(
+        self,
+        instructions: str,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        max_output_tokens: Optional[int] = None,
+    ) -> LLMResponse:
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "instructions": instructions,
+            "input": _messages_to_responses_input(messages),
+            "tools": tools,
+        }
+        if self.reasoning_effort is not None:
+            kwargs["reasoning"] = {"effort": self.reasoning_effort}
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+
+        resp = self.client.responses.create(**kwargs)
+        return _build_llm_response(resp)
+
+    def summarize(
+        self,
+        transcript: str,
+        max_output_tokens: Optional[int] = None,
+    ) -> SummarizationResult:
+        """Summarizer callback for local Ollama inference ($0.00 API cost)."""
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "instructions": SUMMARIZER_INSTRUCTIONS,
+            "input": transcript,
+        }
+        if self.reasoning_effort is not None:
+            kwargs["reasoning"] = {"effort": self.reasoning_effort}
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+        resp = self.client.responses.create(**kwargs)
+        status = getattr(resp, "status", "completed") or "completed"
+        incomplete_details = getattr(resp, "incomplete_details", None)
+        if status != "completed" or incomplete_details is not None:
+            raise RuntimeError(
+                f"Ollama summarization incomplete: status={status!r}, "
+                f"incomplete_details={incomplete_details!r}"
+            )
+        summary_text = (getattr(resp, "output_text", "") or "").strip()
+        if not summary_text:
+            raise RuntimeError("Ollama summarization returned an empty completed response")
+        in_tok, out_tok, cached_tok, cache_write_tok = _extract_usage(getattr(resp, "usage", None))
+        return SummarizationResult(
+            text=summary_text,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_tokens=cached_tok,
+            cache_write_tokens=cache_write_tok,
+            cost_usd=0.0,
         )

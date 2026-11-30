@@ -2,13 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.6.2] - 2026-11-28
+## [0.6.2] - 2026-11-30
 
 ### Fixed
 - **Deep-Copy Receipt Isolation (`get_node_with_status`)**: Used `copy.deepcopy()` instead of shallow `dict()` when returning recoverable nodes/receipts so mutating nested `arguments` or `value` dicts/lists never mutates `graph.nodes`.
 - **Single-Node Cycle (Self-Loop) Detection**: Updated `collapse_cycles()` in `topo_sampler.py` to detect and collapse single-node `sequence` self-loops (`u -> u`) into cycle cluster receipts.
 - **PyPI Logo & Documentation Links**: Replaced relative image and document links in `README.md` with absolute `raw.githubusercontent.com` / `github.com` URLs so the logo, license badge, and doc links render properly on PyPI as well as GitHub.
-- **CI Matrix & Python Support**: Dropped EOL Python 3.9 (unsupported by `ubuntu-latest` runners and `mcp`/`langgraph` dependencies) and aligned `requires-python = ">=3.10"` with the passing 3.10–3.13 CI matrix on Ubuntu and Windows.
+- **CI Matrix & Python Support**: Dropped EOL Python 3.9 (unsupported by `ubuntu-latest` runners and `mcp`/`langgraph` dependencies) and aligned `requires-python = ">=3.10"` with the 3.10–3.13 CI matrix on Ubuntu and Windows.
+
+### Performance
+- **O(N+E) Cycle-Collapse Edge Rebuild**: Hoisted edge-rebuild lookups in `collapse_cycles()` (`topo_sampler.py`) to run in O(N+E) time instead of repeated per-SCC scans.
+
+### Benchmark Harness (`benchmarks/swebench_pilot`, non-core)
+- **`read_file` Defaults, EOF Reporting & Range Validation**: Made `start_line` (default `1`) and `end_line` (default `start_line + 199`) optional in both schema and implementation, added total-line/EOF indicators, and validated invalid line ranges.
+- **Execution Trace & Patch Hygiene**: Added atomic, secret-free `trace.json` persistence and excluded `__pycache__/`, `*.py[cod]`, and `.pytest_cache/` from disposable repo commits and `extract_git_diff()`.
+- **Local Ollama Backend & Sandbox Hardening**: Added `OllamaResponsesClient` with $0 API-cost accounting, truncated/malformed tool-call guards, strict summarization completion checks, persistent Docker sandboxing, and `dev__ledger-001` task fixture.
 
 ## [0.6.1] - 2026-11-28
 

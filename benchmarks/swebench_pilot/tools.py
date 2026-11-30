@@ -47,15 +47,25 @@ BASE_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "read_file",
-        "description": "Read a range of lines from a file in the repository.",
+        "description": (
+            "Read lines from a file in the repository. "
+            "If start_line and end_line are omitted, reads from line 1 up to 200 lines. "
+            "Output includes the total line count and whether end-of-file was reached."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Relative path to the file."},
-                "start_line": {"type": "integer", "description": "1-based start line."},
-                "end_line": {"type": "integer", "description": "1-based inclusive end line."},
+                "start_line": {
+                    "type": "integer",
+                    "description": "1-based start line (optional, defaults to 1).",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "1-based inclusive end line (optional, defaults to start_line + 199).",
+                },
             },
-            "required": ["path", "start_line", "end_line"],
+            "required": ["path"],
             "additionalProperties": False,
         },
     },
@@ -266,10 +276,14 @@ class RepoToolset:
             if name == "list_files":
                 output = self._list_files(arguments["pattern"])
             elif name == "read_file":
+                raw_start = arguments.get("start_line")
+                raw_end = arguments.get("end_line")
+                start_line = int(raw_start) if raw_start is not None else 1
+                end_line = int(raw_end) if raw_end is not None else (start_line + 199)
                 output = self._read_file(
                     arguments["path"],
-                    int(arguments["start_line"]),
-                    int(arguments["end_line"]),
+                    start_line,
+                    end_line,
                 )
             elif name == "edit_file":
                 output = self._edit_file(
@@ -327,15 +341,34 @@ class RepoToolset:
             return "(no matching files)"
         return "\n".join(matches[:200])
 
-    def _read_file(self, rel_path: str, start_line: int, end_line: int) -> str:
+    def _read_file(self, rel_path: str, start_line: int = 1, end_line: Optional[int] = None) -> str:
+        if end_line is None:
+            end_line = start_line + 199
+        if start_line < 1 or end_line < 1:
+            raise ValueError(f"Line numbers must be >= 1 (got start_line={start_line}, end_line={end_line})")
+        if end_line < start_line:
+            raise ValueError(f"end_line ({end_line}) must be >= start_line ({start_line})")
         path = self._resolve_safe_path(rel_path)
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
         lines = path.read_text(encoding="utf-8").splitlines()
-        start_idx = max(0, start_line - 1)
-        end_idx = min(len(lines), end_line)
-        snippet = "\n".join(f"{i + 1}: {lines[i]}" for i in range(start_idx, end_idx))
-        body = snippet or "(empty range)"
+        total_lines = len(lines)
+        if total_lines == 0:
+            body = f"[File {rel_path} is empty (0 lines)]"
+        elif start_line > total_lines:
+            body = (
+                f"[End of file: {rel_path} has {total_lines} lines (1-{total_lines}); "
+                f"requested {start_line}-{end_line} is past EOF]"
+            )
+        else:
+            start_idx = start_line - 1
+            end_idx = min(total_lines, end_line)
+            snippet = "\n".join(f"{i + 1}: {lines[i]}" for i in range(start_idx, end_idx))
+            if end_idx >= total_lines:
+                footer = f"\n[EOF: {rel_path} has {total_lines} total lines]"
+            else:
+                footer = f"\n[Showing lines {start_line}-{end_idx} of {total_lines} in {rel_path}]"
+            body = snippet + footer
         self._append_event(
             {
                 "id": self._next_id("fr"),
@@ -431,10 +464,20 @@ class RepoToolset:
             return f"Receipt not found: {node_id}"
 
     def extract_git_diff(self) -> str:
-        """Return full unified diff against base_sha, including untracked, staged, deleted, and committed changes."""
+        """Return full unified diff against base_sha, excluding bytecode and test caches."""
+        excludes = [
+            "--",
+            ".",
+            ":(exclude,glob)**/__pycache__/**",
+            ":(exclude,glob)__pycache__/**",
+            ":(exclude,glob)**/*.py[cod]",
+            ":(exclude,glob)*.py[cod]",
+            ":(exclude,glob)**/.pytest_cache/**",
+            ":(exclude,glob).pytest_cache/**",
+        ]
         if not self.base_sha:
             proc = subprocess.run(
-                ["git", "diff"],
+                ["git", "diff", *excludes],
                 cwd=str(self.repo_dir),
                 capture_output=True,
                 text=True,
@@ -459,7 +502,7 @@ class RepoToolset:
                 timeout=15,
             )
             proc = subprocess.run(
-                ["git", "diff", "--cached", "--binary", self.base_sha],
+                ["git", "diff", "--cached", "--binary", self.base_sha, *excludes],
                 cwd=str(self.repo_dir),
                 env=env,
                 capture_output=True,

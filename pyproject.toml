@@ -50,6 +50,7 @@ pilot = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+addopts = ["--ignore=runs"]
 
 [tool.setuptools]
 packages = ["tracegc", "tracegc.store", "tracegc.benchmark", "tracegc.benchmark.fixtures"]

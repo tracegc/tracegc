@@ -734,3 +734,711 @@ def test_real_docker_sandbox_end_to_end(tmp_path: Path):
         assert "+    return a + b" in patch
     finally:
         toolset.close()
+
+
+def test_ollama_client_init_and_zero_cost_accounting(tmp_path: Path):
+    """Offline tests for OllamaResponsesClient init, tool parsing, tool-result conversion, usage, $0 cost, and local token fallback."""
+    from benchmarks.swebench_pilot.llm import (
+        OLLAMA_API_KEY,
+        OLLAMA_BASE_URL,
+        OLLAMA_MODEL_NAME,
+        OllamaResponsesClient,
+        _messages_to_responses_input,
+    )
+
+    # 1. Initialization defaults (no real API key, no count_input_tokens)
+    client = OllamaResponsesClient()
+    assert client.provider == "ollama"
+    assert client.is_local is True
+    assert client.model == OLLAMA_MODEL_NAME
+    assert client.base_url == OLLAMA_BASE_URL
+    assert client.client.api_key == OLLAMA_API_KEY
+    assert not hasattr(client, "count_input_tokens")
+
+    # 2. Tool-result conversion preserves call_id
+    converted = _messages_to_responses_input([
+        {"role": "user", "content": "check"},
+        {"role": "assistant", "content": "", "tool_calls": [{"call_id": "call_1", "name": "read_file", "arguments": {"path": "a.py"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+    ])
+    assert converted[1]["type"] == "function_call"
+    assert converted[1]["call_id"] == "call_1"
+    assert converted[2]["type"] == "function_call_output"
+    assert converted[2]["call_id"] == "call_1"
+
+    # 3. Structured function-call parsing + usage extraction + incomplete_details
+    class FakeOllamaResponses:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def create(self, **kwargs: Any) -> Any:
+            self.calls += 1
+            if self.calls == 1:
+                return SimpleNamespace(
+                    status="completed",
+                    incomplete_details=None,
+                    output=[
+                        SimpleNamespace(
+                            type="function_call",
+                            call_id="call_ol_1",
+                            name="edit_file",
+                            arguments='{"path": "calc.py", "old_text": "return a - b  # bug", "new_text": "return a + b"}',
+                        )
+                    ],
+                    output_text="",
+                    usage=SimpleNamespace(input_tokens=400, output_tokens=50),
+                )
+            return SimpleNamespace(
+                status="completed",
+                incomplete_details=None,
+                output=[],
+                output_text="Fixed.",
+                usage=SimpleNamespace(input_tokens=500, output_tokens=30),
+            )
+
+    fake_client = OllamaResponsesClient.__new__(OllamaResponsesClient)
+    fake_client.provider = "ollama"
+    fake_client.is_local = True
+    fake_client.model = "qwen3.5:4b"
+    fake_client.base_url = OLLAMA_BASE_URL
+    fake_client.reasoning_effort = None
+    fake_client.client = SimpleNamespace(responses=FakeOllamaResponses())
+
+    repo_dir = tmp_path / "ollama_repo"
+    _init_buggy_git_repo(repo_dir)
+    runner = PilotRunner(
+        llm_client=fake_client,
+        strategy=build_strategy("tracegc"),
+        max_steps=5,
+        max_cost_usd=0.0001,  # Must NOT block local inference
+    )
+    res = runner.run_task("local__ol-001", "Fix add()", repo_dir=repo_dir)
+    assert res.provider == "ollama"
+    assert res.model == "qwen3.5:4b"
+    assert res.api_cost_usd == 0.0
+    assert res.summarization_cost_usd == 0.0
+    assert res.total_input_tokens == 900
+    assert res.total_output_tokens == 80
+    assert res.token_counter_source == "tiktoken_conservative"
+    assert res.budget_exceeded is False
+    assert "+    return a + b" in res.model_patch
+
+
+def test_cli_provider_selection_and_openai_compat(tmp_path: Path, monkeypatch):
+    """CLI defaults to openai (requires OPENAI_API_KEY) while ollama runs dry-run/live without it."""
+    import pytest
+    from benchmarks.swebench_pilot.cli import main as cli_main
+
+    repo_dir = tmp_path / "cli_prov_repo"
+    _init_buggy_git_repo(repo_dir)
+    task_file = tmp_path / "task.json"
+    task_file.write_text(json.dumps({"instance_id": "t1", "problem_statement": "Fix"}), encoding="utf-8")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    # Default provider=openai requires OPENAI_API_KEY for live run
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        cli_main([
+            "run-dev",
+            "--repo", str(repo_dir),
+            "--task", str(task_file),
+            "--strategy", "tracegc",
+            "--output-dir", str(tmp_path / "out_openai"),
+            "--sandbox", "host_sanitized",
+            "--allow-unsafe-host-exec",
+        ])
+
+    # provider=ollama dry-run succeeds without OPENAI_API_KEY and records defaults
+    out_dir = tmp_path / "out_ollama"
+    rc = cli_main([
+        "run-dev",
+        "--repo", str(repo_dir),
+        "--task", str(task_file),
+        "--strategy", "tracegc",
+        "--provider", "ollama",
+        "--output-dir", str(out_dir),
+        "--sandbox", "host_sanitized",
+        "--allow-unsafe-host-exec",
+        "--dry-run",
+    ])
+    assert rc == 0
+    summary = json.loads((out_dir / "session_summary.json").read_text(encoding="utf-8"))
+    assert summary["provider"] == "ollama"
+    assert summary["model"] == "qwen3.5:4b"
+    assert summary["base_url"] == "http://localhost:11434/v1"
+    assert summary["budget_guard_active"] is False
+
+
+def test_ollama_live_roundtrip_optional():
+    """Optional live Ollama round-trip test; runs only when TRACEGC_RUN_OLLAMA_LIVE=1."""
+    import os
+    import pytest
+    from benchmarks.swebench_pilot.llm import OllamaResponsesClient
+
+    if os.environ.get("TRACEGC_RUN_OLLAMA_LIVE") != "1":
+        pytest.skip("Set TRACEGC_RUN_OLLAMA_LIVE=1 to run live local Ollama integration test")
+
+    client = OllamaResponsesClient()
+    tools = [{
+        "type": "function",
+        "name": "tracegc_probe",
+        "description": "A test function for verifying tool calling.",
+        "parameters": {
+            "type": "object",
+            "properties": {"marker": {"type": "string"}},
+            "required": ["marker"],
+            "additionalProperties": False,
+        },
+    }]
+    r1 = client.generate(
+        instructions="You must call tracegc_probe exactly once with marker=TRACEGC_TOOL_TEST_OK.",
+        messages=[{"role": "user", "content": "Call tracegc_probe with marker=TRACEGC_TOOL_TEST_OK."}],
+        tools=tools,
+        max_output_tokens=512,
+    )
+    assert r1.status == "completed"
+    assert r1.incomplete_details is None
+    assert len(r1.tool_calls) == 1
+    tc = r1.tool_calls[0]
+
+    r2 = client.generate(
+        instructions="Summarize the tool result in one short sentence.",
+        messages=[
+            {"role": "user", "content": "Call tracegc_probe with marker=TRACEGC_TOOL_TEST_OK."},
+            {"role": "assistant", "content": "", "tool_calls": [{"call_id": tc.call_id, "name": tc.name, "arguments": tc.arguments}]},
+            {"role": "tool", "tool_call_id": tc.call_id, "content": '{"ok": true}'},
+        ],
+        tools=tools,
+        max_output_tokens=512,
+    )
+    assert r2.status == "completed"
+    assert r2.incomplete_details is None
+    assert r2.input_tokens > 0
+    assert r2.output_tokens > 0
+    assert len(r2.text.strip()) > 0
+
+
+def test_truncated_and_malformed_tool_calls_never_execute(tmp_path: Path):
+    """Verify A/B/C/D truncation and malformed-JSON safety across OllamaResponsesClient and PilotRunner."""
+    from benchmarks.swebench_pilot.llm import OllamaResponsesClient, OLLAMA_BASE_URL
+
+    def _make_fake_ollama(raw_resp: Any) -> OllamaResponsesClient:
+        c = OllamaResponsesClient.__new__(OllamaResponsesClient)
+        c.provider = "ollama"
+        c.is_local = True
+        c.model = "qwen3.5:4b"
+        c.base_url = OLLAMA_BASE_URL
+        c.reasoning_effort = None
+        c.client = SimpleNamespace(
+            responses=SimpleNamespace(create=lambda **kwargs: raw_resp)
+        )
+        return c
+
+    # Case A: Incomplete response with a valid-looking edit_file function call -> never executed
+    repo_a = tmp_path / "repo_a"
+    _init_buggy_git_repo(repo_a)
+    raw_a = SimpleNamespace(
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+        output=[
+            SimpleNamespace(
+                type="function_call",
+                call_id="call_trunc_valid",
+                name="edit_file",
+                arguments='{"path": "calc.py", "old_text": "return a - b  # bug", "new_text": "return a + b"}',
+            )
+        ],
+        output_text="",
+        usage=SimpleNamespace(input_tokens=100, output_tokens=128),
+    )
+    client_a = _make_fake_ollama(raw_a)
+    parsed_a = client_a.generate("sys", [{"role": "user", "content": "fix"}], [])
+    assert parsed_a.tool_calls == []
+    assert parsed_a.status == "incomplete"
+    assert parsed_a.incomplete_details == {"reason": "max_output_tokens"}
+
+    res_a = PilotRunner(
+        llm_client=client_a,
+        strategy=build_strategy("tracegc"),
+        max_steps=5,
+    ).run_task("trunc__a", "Fix add()", repo_dir=repo_a)
+    assert res_a.incomplete_trace is True
+    assert res_a.model_patch == ""
+    assert "return a - b  # bug" in (repo_a / "calc.py").read_text(encoding="utf-8")
+
+    # Even if a custom client returns tool_calls alongside status="incomplete", runner must block execution
+    class CustomIncompleteRunnerClient:
+        provider = "ollama"
+        is_local = True
+        model = "qwen3.5:4b"
+        reasoning_effort = None
+
+        def generate(self, instructions, messages, tools, max_output_tokens=None):
+            return LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCallRequest(
+                        call_id="call_bypass_guard",
+                        name="edit_file",
+                        arguments={"path": "calc.py", "old_text": "return a - b  # bug", "new_text": "return a + b"},
+                    )
+                ],
+                input_tokens=100,
+                output_tokens=128,
+                status="incomplete",
+                incomplete_details={"reason": "max_output_tokens"},
+            )
+
+    repo_a2 = tmp_path / "repo_a2"
+    _init_buggy_git_repo(repo_a2)
+    res_a2 = PilotRunner(
+        llm_client=CustomIncompleteRunnerClient(),
+        strategy=build_strategy("tracegc"),
+        max_steps=5,
+    ).run_task("trunc__a2", "Fix add()", repo_dir=repo_a2)
+    assert res_a2.incomplete_trace is True
+    assert res_a2.model_patch == ""
+    assert "return a - b  # bug" in (repo_a2 / "calc.py").read_text(encoding="utf-8")
+
+    # Case B: Incomplete response with malformed, truncated JSON arguments -> no JSONDecodeError, no execution
+    repo_b = tmp_path / "repo_b"
+    _init_buggy_git_repo(repo_b)
+    raw_b = SimpleNamespace(
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+        output=[
+            SimpleNamespace(
+                type="function_call",
+                call_id="call_trunc_badjson",
+                name="edit_file",
+                arguments='{"path": "calc.py", "old_text": "return a - b',
+            )
+        ],
+        output_text="",
+        usage=SimpleNamespace(input_tokens=100, output_tokens=128),
+    )
+    res_b = PilotRunner(
+        llm_client=_make_fake_ollama(raw_b),
+        strategy=build_strategy("tracegc"),
+        max_steps=5,
+    ).run_task("trunc__b", "Fix add()", repo_dir=repo_b)
+    assert res_b.incomplete_trace is True
+    assert res_b.model_patch == ""
+    assert "return a - b  # bug" in (repo_b / "calc.py").read_text(encoding="utf-8")
+
+    # Case C: Completed response with malformed function-call arguments -> safe protocol failure, no execution
+    repo_c = tmp_path / "repo_c"
+    _init_buggy_git_repo(repo_c)
+    raw_c = SimpleNamespace(
+        status="completed",
+        incomplete_details=None,
+        output=[
+            SimpleNamespace(
+                type="function_call",
+                call_id="call_bad_json",
+                name="run_command",
+                arguments='{"command": "echo oops',
+            )
+        ],
+        output_text="",
+        usage=SimpleNamespace(input_tokens=100, output_tokens=20),
+    )
+    client_c = _make_fake_ollama(raw_c)
+    parsed_c = client_c.generate("sys", [{"role": "user", "content": "run"}], [])
+    assert parsed_c.tool_calls == []
+    assert parsed_c.parse_error is not None
+    assert "Malformed function_call arguments" in parsed_c.parse_error
+
+    res_c = PilotRunner(
+        llm_client=client_c,
+        strategy=build_strategy("tracegc"),
+        max_steps=5,
+    ).run_task("trunc__c", "Fix add()", repo_dir=repo_c)
+    assert res_c.incomplete_trace is True
+    assert "Malformed function_call arguments" in (res_c.incomplete_reason or "")
+    assert res_c.model_patch == ""
+
+    # Case D: Normal completed function call -> tool execution succeeds
+    repo_d = tmp_path / "repo_d"
+    _init_buggy_git_repo(repo_d)
+    calls_d = {"n": 0}
+
+    def create_d(**kwargs):
+        calls_d["n"] += 1
+        if calls_d["n"] == 1:
+            return SimpleNamespace(
+                status="completed",
+                incomplete_details=None,
+                output=[
+                    SimpleNamespace(
+                        type="function_call",
+                        call_id="call_ok_1",
+                        name="edit_file",
+                        arguments='{"path": "calc.py", "old_text": "return a - b  # bug", "new_text": "return a + b"}',
+                    )
+                ],
+                output_text="",
+                usage=SimpleNamespace(input_tokens=150, output_tokens=40),
+            )
+        return SimpleNamespace(
+            status="completed",
+            incomplete_details=None,
+            output=[],
+            output_text="Done.",
+            usage=SimpleNamespace(input_tokens=200, output_tokens=15),
+        )
+
+    client_d = _make_fake_ollama(None)
+    client_d.client = SimpleNamespace(responses=SimpleNamespace(create=create_d))
+    res_d = PilotRunner(
+        llm_client=client_d,
+        strategy=build_strategy("tracegc"),
+        max_steps=5,
+    ).run_task("trunc__d", "Fix add()", repo_dir=repo_d)
+    assert res_d.incomplete_trace is False
+    assert "+    return a + b" in res_d.model_patch
+
+
+def test_ollama_summarize_rejects_incomplete_and_falls_back():
+    """Verify OllamaResponsesClient.summarize() accepts completed, rejects incomplete/truncated, falls back safely, and leaves OpenAI unchanged."""
+    import pytest
+    from benchmarks.swebench_pilot.llm import (
+        OLLAMA_BASE_URL,
+        OllamaResponsesClient,
+        OpenAIResponsesClient,
+    )
+
+    def _make_ollama(raw_resp: Any) -> OllamaResponsesClient:
+        c = OllamaResponsesClient.__new__(OllamaResponsesClient)
+        c.provider = "ollama"
+        c.is_local = True
+        c.model = "qwen3.5:4b"
+        c.base_url = OLLAMA_BASE_URL
+        c.reasoning_effort = None
+        c.client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: raw_resp))
+        return c
+
+    # 1. Completed summary is accepted with preserved usage and $0.00 cost
+    ok_resp = SimpleNamespace(
+        status="completed",
+        incomplete_details=None,
+        output_text="Concise summary.",
+        usage=SimpleNamespace(input_tokens=250, output_tokens=40),
+    )
+    ok_res = _make_ollama(ok_resp).summarize("step 1\nstep 2")
+    assert ok_res.text == "Concise summary."
+    assert ok_res.input_tokens == 250
+    assert ok_res.output_tokens == 40
+    assert ok_res.cost_usd == 0.0
+
+    # 2. Incomplete status is rejected with descriptive error
+    inc_resp = SimpleNamespace(
+        status="incomplete",
+        incomplete_details=None,
+        output_text="Partial...",
+        usage=SimpleNamespace(input_tokens=250, output_tokens=128),
+    )
+    with pytest.raises(RuntimeError, match="Ollama summarization incomplete"):
+        _make_ollama(inc_resp).summarize("step 1\nstep 2")
+
+    # 3. Truncated summary (incomplete_details != None) is rejected and strategy falls back to original context
+    trunc_resp = SimpleNamespace(
+        status="completed",
+        incomplete_details={"reason": "max_output_tokens"},
+        output_text="Truncated...",
+        usage=SimpleNamespace(input_tokens=250, output_tokens=128),
+    )
+    ollama_trunc = _make_ollama(trunc_resp)
+    strat = build_strategy(
+        "llm_summarization",
+        summarizer_fn=ollama_trunc.summarize,
+        trigger_messages=1,
+        keep_recent=1,
+    )
+    messages = [
+        {"role": "user", "content": "Fix bug"},
+        {"role": "assistant", "content": "Read file"},
+        {"role": "assistant", "content": "Run test"},
+    ]
+    prep = strat.prepare(messages, [])
+    assert prep.metrics.failed is True
+    assert "incomplete" in (prep.metrics.error or "")
+    assert prep.messages == messages
+
+    # 3b. Completed but empty/whitespace-only summary is rejected and triggers fallback
+    empty_resp = SimpleNamespace(
+        status="completed",
+        incomplete_details=None,
+        output_text="   \n\t ",
+        usage=SimpleNamespace(input_tokens=250, output_tokens=0),
+    )
+    strat_empty = build_strategy(
+        "llm_summarization",
+        summarizer_fn=_make_ollama(empty_resp).summarize,
+        trigger_messages=1,
+        keep_recent=1,
+    )
+    prep_empty = strat_empty.prepare(messages, [])
+    assert prep_empty.metrics.failed is True
+    assert "empty completed response" in (prep_empty.metrics.error or "")
+    assert prep_empty.messages == messages
+
+    # 4. OpenAI summarization behaviour remains unchanged
+    oai = OpenAIResponsesClient.__new__(OpenAIResponsesClient)
+    oai.provider = "openai"
+    oai.is_local = False
+    oai.model = "gpt-6.2-sol"
+    oai.reasoning_effort = "medium"
+    oai.client = SimpleNamespace(
+        responses=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(
+                status="completed",
+                incomplete_details=None,
+                output_text="OpenAI summary.",
+                usage=SimpleNamespace(input_tokens=1000, output_tokens=100),
+            )
+        )
+    )
+    oai_res = oai.summarize("step 1")
+    assert oai_res.text == "OpenAI summary."
+    assert oai_res.cost_usd > 0.0
+
+
+def test_extract_git_diff_excludes_pyc_and_pytest_cache_and_keeps_py_changes(tmp_path: Path):
+    import subprocess
+    from benchmarks.swebench_pilot.dev_tasks.create_dev_repo import create_repo
+    from benchmarks.swebench_pilot.tools import RepoToolset
+
+    repo = tmp_path / "dev_repo"
+    create_repo(repo)
+    assert (repo / ".gitignore").exists()
+    gitignore_text = (repo / ".gitignore").read_text(encoding="utf-8")
+    assert "__pycache__/" in gitignore_text
+    assert "*.py[cod]" in gitignore_text
+    assert ".pytest_cache/" in gitignore_text
+
+    # Commit an extra .py file so we can test deletion cleanly
+    obsolete = repo / "obsolete.py"
+    obsolete.write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "obsolete.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add obsolete"], cwd=repo, check=True, capture_output=True)
+
+    # Create cache artifacts (both untracked and force-staged to test extract_git_diff directly)
+    pycache_dir = repo / "__pycache__"
+    pycache_dir.mkdir(parents=True, exist_ok=True)
+    (pycache_dir / "mod.cpython-311.pyc").write_bytes(b"\x00\x01\x02pyc")
+    pytest_cache_dir = repo / ".pytest_cache"
+    pytest_cache_dir.mkdir(parents=True, exist_ok=True)
+    (pytest_cache_dir / "README.md").write_text("cache", encoding="utf-8")
+    (repo / "stray.pyc").write_bytes(b"pyc")
+    subprocess.run(
+        ["git", "add", "-f", "__pycache__/mod.cpython-311.pyc", ".pytest_cache/README.md", "stray.pyc"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    # Real .py changes: modify, create, delete
+    target_py = next(p for p in repo.rglob("*.py") if p.name not in {"__init__.py", "obsolete.py"})
+    target_py_rel = target_py.relative_to(repo).as_posix()
+    target_py.write_text(target_py.read_text(encoding="utf-8") + "\n# modified\n", encoding="utf-8")
+    (repo / "new_helper.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
+    obsolete.unlink()
+
+    toolset = RepoToolset(repo_dir=repo, sandbox_mode="host_sanitized")
+    patch = toolset.extract_git_diff()
+
+    assert target_py_rel in patch
+    assert "new_helper.py" in patch
+    assert "obsolete.py" in patch
+    assert "__pycache__" not in patch
+    assert ".pyc" not in patch
+    assert ".pytest_cache" not in patch
+
+
+def test_trace_json_persisted_chronologically_and_without_secrets(tmp_path: Path, monkeypatch):
+    from benchmarks.swebench_pilot.dev_tasks.create_dev_repo import create_repo
+    from benchmarks.swebench_pilot.llm import LLMResponse, ToolCallRequest
+    from benchmarks.swebench_pilot.runner import PilotRunner
+    from benchmarks.swebench_pilot.strategies import build_strategy
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+    repo = tmp_path / "dev_repo"
+    create_repo(repo)
+    target_py_rel = next(p for p in repo.rglob("*.py") if p.name != "__init__.py").relative_to(repo).as_posix()
+    trace_path = tmp_path / "out" / "trace.json"
+
+    class _TwoStepClient:
+        provider = "ollama"
+        model = "qwen3.5:4b"
+        reasoning_effort = None
+        is_local = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, instructions, messages, tools, max_output_tokens=4096):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    text="Let me inspect the file.",
+                    tool_calls=[
+                        ToolCallRequest(
+                            call_id="call_1",
+                            name="read_file",
+                            arguments={"path": target_py_rel, "start_line": 1, "end_line": 10},
+                        )
+                    ],
+                    input_tokens=100,
+                    output_tokens=20,
+                    status="completed",
+                )
+            return LLMResponse(
+                text="Inspection complete.",
+                tool_calls=[],
+                input_tokens=150,
+                output_tokens=15,
+                status="completed",
+            )
+
+    runner = PilotRunner(
+        strategy=build_strategy("full_history"),
+        llm_client=_TwoStepClient(),
+        max_steps=5,
+        sandbox_mode="host_sanitized",
+    )
+    res = runner.run_task(
+        instance_id="dev__ledger-001",
+        problem_statement="Inspect repo file",
+        repo_dir=repo,
+        trace_output_path=trace_path,
+    )
+
+    assert res.stop_reason == "completed"
+    assert trace_path.exists()
+    raw = trace_path.read_text(encoding="utf-8")
+    assert "sk-secret-do-not-leak" not in raw
+    data = json.loads(raw)
+    assert data["provider"] == "ollama"
+    assert data["model"] == "qwen3.5:4b"
+    assert data["stop_reason"] == "completed"
+    assert len(data["trace_steps"]) == 2
+    assert data["trace_steps"][0]["step"] == 1
+    assert data["trace_steps"][0]["assistant_text"] == "Let me inspect the file."
+    assert data["trace_steps"][0]["tool_calls"][0]["name"] == "read_file"
+    assert len(data["trace_steps"][0]["tool_results"]) == 1
+    assert data["trace_steps"][1]["step"] == 2
+    assert data["trace_steps"][1]["assistant_text"] == "Inspection complete."
+    assert len(data["messages"]) >= 4
+    assert len(data["events"]) >= 1
+
+
+def test_trace_json_written_atomically_on_mid_run_failure(tmp_path: Path):
+    import pytest
+    from benchmarks.swebench_pilot.dev_tasks.create_dev_repo import create_repo
+    from benchmarks.swebench_pilot.llm import LLMResponse, ToolCallRequest
+    from benchmarks.swebench_pilot.runner import PilotRunner
+    from benchmarks.swebench_pilot.strategies import build_strategy
+
+    repo = tmp_path / "dev_repo"
+    create_repo(repo)
+    target_py_rel = next(p for p in repo.rglob("*.py") if p.name != "__init__.py").relative_to(repo).as_posix()
+    out_dir = tmp_path / "out"
+    trace_path = out_dir / "trace.json"
+
+    class _CrashingClient:
+        provider = "ollama"
+        model = "qwen3.5:4b"
+        reasoning_effort = None
+        is_local = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, instructions, messages, tools, max_output_tokens=4096):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    text="Reading file before crash.",
+                    tool_calls=[
+                        ToolCallRequest(
+                            call_id="call_1",
+                            name="read_file",
+                            arguments={"path": target_py_rel, "start_line": 1, "end_line": 5},
+                        )
+                    ],
+                    input_tokens=80,
+                    output_tokens=15,
+                    status="completed",
+                )
+            raise RuntimeError("simulated mid-run crash")
+
+    runner = PilotRunner(
+        strategy=build_strategy("full_history"),
+        llm_client=_CrashingClient(),
+        max_steps=5,
+        sandbox_mode="host_sanitized",
+    )
+    with pytest.raises(RuntimeError, match="simulated mid-run crash"):
+        runner.run_task(
+            instance_id="dev__ledger-001",
+            problem_statement="Fix bug",
+            repo_dir=repo,
+            trace_output_path=trace_path,
+        )
+
+    assert trace_path.exists()
+    assert list(out_dir.glob("*.tmp")) == []
+    data = json.loads(trace_path.read_text(encoding="utf-8"))
+    assert data["incomplete_trace"] is True
+    assert data["stop_reason"] == "error: RuntimeError"
+    assert "simulated mid-run crash" in (data["incomplete_reason"] or "")
+    assert len(data["trace_steps"]) == 1
+    assert data["trace_steps"][0]["tool_calls"][0]["name"] == "read_file"
+    assert len(data["trace_steps"][0]["tool_results"]) == 1
+
+
+def test_read_file_defaults_eof_and_range_validation(tmp_path: Path):
+    from benchmarks.swebench_pilot.tools import RepoToolset, get_tool_schemas
+
+    schemas = {s["name"]: s for s in get_tool_schemas()}
+    assert schemas["read_file"]["parameters"]["required"] == ["path"]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "sample.py").write_text("\n".join(f"line_{i}" for i in range(1, 11)), encoding="utf-8")
+    (repo / "empty.py").write_text("", encoding="utf-8")
+    toolset = RepoToolset(repo_dir=repo, sandbox_mode="host_sanitized")
+
+    # 1. Omitted start_line and end_line -> defaults to 1..200 and reports EOF
+    full_out = toolset.execute("read_file", {"path": "sample.py"})
+    assert "1: line_1" in full_out
+    assert "10: line_10" in full_out
+    assert "[EOF: sample.py has 10 total lines]" in full_out
+
+    # 2. Omitted start_line with explicit end_line -> defaults start_line=1
+    head_out = toolset.execute("read_file", {"path": "sample.py", "end_line": 3})
+    assert "1: line_1" in head_out
+    assert "3: line_3" in head_out
+    assert "[Showing lines 1-3 of 10 in sample.py]" in head_out
+
+    # 3. Both start_line and end_line supplied
+    mid_out = toolset.execute("read_file", {"path": "sample.py", "start_line": 4, "end_line": 6})
+    assert "4: line_4" in mid_out
+    assert "6: line_6" in mid_out
+    assert "[Showing lines 4-6 of 10 in sample.py]" in mid_out
+
+    # 4. Out-of-range request past EOF -> informative message
+    eof_out = toolset.execute("read_file", {"path": "sample.py", "start_line": 30, "end_line": 80})
+    assert "End of file" in eof_out
+    assert "10 lines (1-10)" in eof_out
+    assert "past EOF" in eof_out
+
+    # 5. Empty file -> informative message
+    empty_out = toolset.execute("read_file", {"path": "empty.py"})
+    assert "empty (0 lines)" in empty_out
+
+    # 6. Invalid line ranges -> informative ERROR without crashing
+    bad_start = toolset.execute("read_file", {"path": "sample.py", "start_line": 0, "end_line": 5})
+    assert bad_start.startswith("ERROR:")
+    bad_order = toolset.execute("read_file", {"path": "sample.py", "start_line": 8, "end_line": 3})
+    assert bad_order.startswith("ERROR:")

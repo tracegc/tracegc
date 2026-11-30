@@ -8,6 +8,11 @@ import subprocess
 from pathlib import Path
 
 FILES = {
+    ".gitignore": (
+        "__pycache__/\n"
+        "*.py[cod]\n"
+        ".pytest_cache/\n"
+    ),
     "ledger/__init__.py": (
         'from .models import LineItem, Invoice\n'
         'from .discounts import compute_discount\n'
